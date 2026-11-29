@@ -8,24 +8,24 @@ import logging
 import time
 import uuid
 from datetime import datetime
-import time as _time
-from typing import Any, Dict, List
+from contextlib import nullcontext
+from dataclasses import replace
+from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field, ValidationError
 
-from ..pipeline import parse_query, validate_spatial
-from ..pipeline.gazetteer import normalize_entity_name
-from ..retrieval import execute_local_lookup
-from ..retrieval.geometry_resolver import (
-    resolve_geometries, build_city_buffer, buffer_from_point, cities_within_buffer,
-    resolve_named_geometry, execute_operation, fold_union, targets_within_buffer,
-)
-from ..messaging import send_kqml_ask
-from ..messaging.kqml_geometry_client import send_kqml_geometry_ask, send_kqml_city_buffer_ask
-from ..result import merge_results
-from ..evaluation import log_evaluation_metrics
-from kqml_messaging import MessageFactory, response_status
+from ..pipeline import run as run_pipeline
+from ..messaging.agent_registry import AGENT_NAME, PRIMARY_PEER
+from ..pipeline.query_params import DEFAULT_ENTITY_TYPE, RELATIONSHIP_TYPES, system_capabilities_description
+from ..retrieval.gap_detector import Exchange, answer_query, get_shapes
+from ..retrieval.spatial_compute import buffer_query, resolve_relationship, run_operation
+from ..evaluation import log_evaluation_metrics, trace
+from ..result.totals import full_total_years, year_totals
+from ..settings import LLM_MODELS, TOTAL_HINT_WINDOW_YEARS
+from .. import llm
+from ..auth import AuthUser, acting_as, current_user, require_user
+from kqml_messaging import response_status
 
 log = logging.getLogger("agent1.controller.query")
 router = APIRouter()
@@ -35,6 +35,33 @@ SEPARATOR = "_" * 60
 
 class UserQuery(BaseModel):
     query: str = Field(..., min_length=5, max_length=500)
+    # The language model for this question — an id from GET /llms
+    # (config/settings.yaml llm.models), used for classify, extract and SQL.
+    # Omit it for the default (LLM_DEFAULT in .env, else llm.default).
+    llm: Optional[str] = Field(None, min_length=1, max_length=100)
+    # Older field: an OpenAI model name ("gpt-4o-mini") or a model id. Prefer `llm`.
+    model: Optional[str] = Field(None, min_length=1, max_length=100)
+    # For the evaluation: also return a step-by-step record of how the question
+    # was answered (agent1/evaluation/trace) under "trace".
+    trace: bool = False
+
+
+def _choice(body: UserQuery) -> Optional[str]:
+    """The model id a request asks for (None: the default)."""
+    wanted = body.llm or body.model
+    if wanted is None or wanted in LLM_MODELS:
+        return wanted
+    for choice, spec in LLM_MODELS.items():            # an OpenAI model name, the older form
+        if spec["provider"] == "openai" and spec.get("model") == wanted:
+            return choice
+    raise HTTPException(status_code=400, detail=f"unknown model {wanted!r} — see GET /llms")
+
+
+@router.get("/llms")
+def list_llms(user: AuthUser = Depends(require_user)):
+    """The language models a question can be answered with, and which are
+    configured on this agent (their credentials are in .env)."""
+    return {"default": llm.default_model(), "models": llm.options()}
 
 
 class QueryInfo(BaseModel):
@@ -43,6 +70,11 @@ class QueryInfo(BaseModel):
     spatial: List[str]
     temporal: List[int]
     attributes: List[str]
+    # Which entities.yaml entity type the rows in `data` are about. Each row
+    # names its place in `spatial` (the KQML wire's own field name) whatever
+    # the type, so a client reads this to label the column ("federal state",
+    # "river") instead of assuming one type.
+    entity_type: str
 
 
 class DataGroups(BaseModel):
@@ -64,15 +96,15 @@ class Summary(BaseModel):
 
 class Provenance(BaseModel):
     kqml_turns:             int
-    records_from_agent_1:   int
-    records_from_agent_2:   int
+    records_local:   int
+    records_peer:   int
     records_from_both:      int
     records_unavailable:    int
 
 
 class Tokens(BaseModel):
-    agent_1: int
-    agent_2: int
+    local: int
+    peer: int
     total:   int
 
 
@@ -92,51 +124,76 @@ class QueryResponse(BaseModel):
     summary:     Summary
     provenance:  Provenance
     performance: Performance
+    # Only when the question asked for the places combined (result/totals.py)
+    totals:           Optional[List[Dict[str, Any]]] = None
+    full_total_years: Optional[List[int]] = None
 
 
 @router.post("/query")
-def handle_query(body: UserQuery):
+def handle_query(body: UserQuery, user: AuthUser = Depends(require_user)):
+    """Answer one question for the logged-in user, with the model it chose;
+    the response says which."""
+    try:
+        with acting_as(user), llm.using(_choice(body)) as chosen, \
+                (trace.recording() if body.trace else nullcontext()) as recorded:
+            if not llm.configured(chosen):
+                raise HTTPException(status_code=400, detail=(
+                    f"{LLM_MODELS[chosen]['label']} is not configured on {AGENT_NAME} — "
+                    f"its credentials are missing from the agent's .env"))
+            result = _answer(body)
+    except llm.UnknownModel as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    data = result.model_dump() if isinstance(result, BaseModel) else dict(result)
+    data["llm"] = {"id": chosen, "label": LLM_MODELS[chosen]["label"]}
+    if recorded is not None:
+        data["trace"] = recorded.to_dict()
+    return data
+
+
+def _answer(body: UserQuery):
     t0 = time.perf_counter()
     request_id = uuid.uuid4().hex[:8]
     timestamp  = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     log.info(SEPARATOR)
     log.info("                       START")
-    log.info("         New user query received by Agent 1")
+    log.info("         New user query received by %s", AGENT_NAME)
     log.info(SEPARATOR)
     log.info("       │ Request ID : %s", request_id)
     log.info("       │ Query      : %r", body.query)
+    log.info("       │ User       : %s", current_user())
 
-    # ── Step 1: Parse NL query ─────────────────────────────────────────────────
-    log.info("STEP 1 │ Parsing natural-language query with GPT-4o mini ...")
+    # ── Step 1: understand the question (clean, classify, extract params) ────
+    log.info("STEP 1 │ Parsing natural-language query with %s ...", llm.entry()["label"])
     try:
-        params, tokens_agent1 = parse_query(body.query)
+        params = run_pipeline(body.query)
     except Exception as exc:
         log.error("STEP 1 │ FAILED – %s", exc)
         raise HTTPException(status_code=400, detail=f"Parse error: {exc}") from exc
+    tokens_local = params.classify_tokens + params.extract_tokens
 
     log.info("STEP 1 │ Done")
     log.info("       │ Query type : %s", params.query_type)
 
     # ── Unrelated — reject before any DB lookup or KQML exchange ───────────────
     if params.query_type == "UNRELATED":
-        return _handle_unrelated(params, body.query, request_id, timestamp, t0, tokens_agent1)
+        return _handle_unrelated(params, body.query, request_id, timestamp, t0, tokens_local)
 
     # ── Data was asked for but no year was named or implied ────────────────────
     if params.query_type == "NEEDS_YEAR":
-        return _handle_needs_year(params, body.query, request_id, timestamp, t0, tokens_agent1)
+        return _handle_needs_year(params, body.query, request_id, timestamp, t0, tokens_local)
 
     # ── Geometry lookup — bypass demographics pipeline entirely ───────────────
     if params.query_type == "GEOMETRY_LOOKUP":
-        return _handle_geometry(params, body.query, request_id, timestamp, t0, tokens_agent1)
+        return _handle_geometry(params, body.query, request_id, timestamp, t0, tokens_local)
 
     # ── Spatial operation (Scenarios 13-16, 20) — named entities, no data lookup
     if params.query_type == "SPATIAL_OPERATION":
-        return _handle_spatial_operation(params, body.query, request_id, timestamp, t0, tokens_agent1)
+        return _handle_spatial_operation(params, body.query, request_id, timestamp, t0, tokens_local)
 
     # ── Relationship buffer over an open target type (Scenario 21) ────────────
     if params.query_type == "SPATIAL_RELATIONSHIP_BUFFER":
-        return _handle_relationship_buffer(params, body.query, request_id, timestamp, t0, tokens_agent1)
+        return _handle_relationship_buffer(params, body.query, request_id, timestamp, t0, tokens_local)
 
     log.info("       │ Spatial    : %s", params.spatial)
     log.info("       │ Temporal   : %s", params.temporal)
@@ -146,28 +203,32 @@ def handle_query(body: UserQuery):
         log.info("       │ Relationship: type=%s  refs=%s  dist_km=%s",
                  rel.type, rel.refs, rel.distance_km)
 
-    # ── Step 2: Resolve spatial relationships ──────────────────────────────────
-    if params.query_type != "DIRECT_LOOKUP":
-        log.info("STEP 2 │ Resolving spatial relationship via PostGIS (%s) ...",
-                 params.query_type)
-        before = list(params.spatial)
-        params = validate_spatial(params)
-        log.info("STEP 2 │ Done")
-        log.info("       │ Before  : %s", before)
-        log.info("       │ Resolved: %s (%d states)", params.spatial, len(params.spatial))
+    # ── Step 2: a relationship question first finds WHICH states qualify:
+    # get the shapes it needs (asking Agent-2 for missing ones), then the
+    # LLM-written relationship SQL (Scenarios 17-19) ────────────────────────────
+    rel_queries: List[str] = []
+    rel_exchange = Exchange()
+    if params.query_type in RELATIONSHIP_TYPES:
+        try:
+            params = resolve_relationship(params, rel_queries, rel_exchange)
+        except ValueError as exc:
+            log.error("STEP 2 │ FAILED – %s", exc)
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        log.info("STEP 2 │ Resolved (%s): %s (%d matches)",
+                 params.query_type, params.spatial, len(params.spatial))
     else:
         log.info("STEP 2 │ Skipped (DIRECT_LOOKUP – no spatial resolution needed)")
 
     # ── Pure spatial question — the query asked only WHICH states, not for data
     if params.query_type != "DIRECT_LOOKUP" and not params.attributes:
         t1 = time.perf_counter()
-        states = [] if params.spatial == ["all"] else list(params.spatial)
-        status = response_status(has_found=bool(states), has_missing=not states)
+        matches = [] if params.spatial == ["all"] else list(params.spatial)
+        status = response_status(has_found=bool(matches), has_missing=not matches)
         total_ms = (t1 - t0) * 1000
 
         log.info(SEPARATOR)
-        log.info("DONE   │ [%s] %s (spatial-only) status=%s  states=%d  %.0f ms",
-                 request_id, params.query_type, status, len(states), total_ms)
+        log.info("DONE   │ [%s] %s (spatial-only) status=%s  matches=%d  %.0f ms",
+                 request_id, params.query_type, status, len(matches), total_ms)
         log.info(SEPARATOR)
 
         log_evaluation_metrics({
@@ -177,27 +238,29 @@ def handle_query(body: UserQuery):
             "query_type":        params.query_type,
             "classify_tokens":   params.classify_tokens,
             "extract_tokens":    params.extract_tokens,
+            "classify_model":     params.classify_model,
+            "extract_model":      params.extract_model,
             "extracted_data":    params.extracted_data,
             "local_resolution": {
-                "resolution_method": f"PostGIS spatial relationship ({params.query_type})",
-                "resolved_states":   states,
-                "note":              "verdict relationships (adjacency/direction/distance) are "
-                                      "computed locally via PostGIS once geometries are present — "
-                                      "no demographic data was requested, so no KQML ask was needed",
+                "resolution_method": f"LLM-written PostGIS relationship SQL ({params.query_type})",
+                "candidate_type":    params.entity_type,
+                "resolved":          matches,
+                "unknown":           params.unknown_places,
+                "sql_queries":       rel_queries,
             },
-            "kqml_exchanges":    [],
+            "kqml_exchanges":    rel_exchange.messages,
             "phase1_ms":         total_ms,
             "phase2_ms":         0.0,
             "phase3_ms":         0.0,
             "total_ms":          total_ms,
-            "tokens_agent1":     tokens_agent1,
-            "tokens_agent2":     0,
-            "tokens_total":      tokens_agent1,
-            "total_records":     len(states),
-            "total_data_points": len(states),
-            "present_data_points": len(states),
+            "tokens_local":     tokens_local,
+            "tokens_peer":     rel_exchange.tokens_peer,
+            "tokens_total":      tokens_local + rel_exchange.tokens_peer,
+            "total_records":     len(matches),
+            "total_data_points": len(matches),
+            "present_data_points": len(matches),
             "missing_data_points": 0,
-            "complete_records":  len(states),
+            "complete_records":  len(matches),
             "partial_records":   0,
             "empty_records":     0,
             "status":            status,
@@ -210,6 +273,7 @@ def handle_query(body: UserQuery):
             "query": {
                 "raw":  body.query,
                 "type": params.query_type,
+                "entity_type": params.entity_type,
                 "relationship": {
                     "type":        rel.type if rel else None,
                     "subject":     rel.subject if rel else None,
@@ -218,85 +282,52 @@ def handle_query(body: UserQuery):
                 },
             },
             # A question that named a subject asked a yes/no. `verdict` carries
-            # it; `states` still carries the set the verdict was read from, so
+            # it; `matches` still carries the set the verdict was read from, so
             # the answer can be checked. verdict is null both when the question
             # asked for the list rather than a verdict, and when the subject or
-            # reference has no geometry anywhere - see `unknown_states` for the
+            # reference has no geometry anywhere - see `unknown` for the
             # latter: a null verdict with the subject listed there means the
             # relationship genuinely could not be tested, not "no".
             "verdict": params.verdict,
-            "states": states,
-            "unknown_states": params.unknown_states,
-            "summary": {"total": len(states), "verdict": params.verdict,
-                       "unknown": len(params.unknown_states)},
+            "matches": matches,
+            "unknown": params.unknown_places,
+            "summary": {"total": len(matches), "verdict": params.verdict,
+                       "unknown": len(params.unknown_places),
+                       "kqml_turns": rel_exchange.kqml_turns},
             "performance": {
                 "phase1_ms": round(total_ms, 1),
                 "phase2_ms": 0.0,
                 "phase3_ms": 0.0,
                 "total_ms":  round(total_ms, 1),
-                "tokens": {"agent_1": tokens_agent1, "agent_2": 0, "total": tokens_agent1},
+                "tokens": {"local": tokens_local, "peer": rel_exchange.tokens_peer,
+                           "total": tokens_local + rel_exchange.tokens_peer},
             },
         }
 
-    # ── Step 3: Local database lookup ─────────────────────────────────────────
-    log.info("STEP 3 │ Querying Agent-1 local database ...")
-    log.info("       │ Looking for %d state(s) × %d year(s) × attrs=%s",
+    # ── Steps 3-5: local lookup, KQML ask for gaps, merge — one call now,
+    # in retrieval/gap_detector.py's answer_query() ───────────────────────────
+    log.info("STEP 3-5 │ Resolving locally, asking %s for gaps, merging ...", PRIMARY_PEER)
+    log.info("       │ Looking for %d place(s) × %d year(s) × attrs=%s",
              len(params.spatial), len(params.temporal), params.attributes)
 
-    local_result = execute_local_lookup(params)
+    answered = answer_query(params)
+    local_result   = answered.local_result
+    merged         = answered.merged
+    kqml_turns     = answered.kqml_turns + rel_exchange.kqml_turns
+    tokens_peer  = answered.tokens_peer + rel_exchange.tokens_peer
+    kqml_exchanges = rel_exchange.messages + answered.kqml_exchanges
+    phase1_ms      = answered.phase1_ms
+    phase2_ms      = answered.phase2_ms
+    phase3_ms      = answered.phase3_ms
 
-    log.info("STEP 3 │ Done")
-    log.info("       │ Found    : %d record(s)", len(local_result.found))
-    log.info("       │ Gaps     : %d slot(s)", len(local_result.gaps))
+    log.info("STEP 3-5 │ Done")
+    log.info("       │ Found locally : %d record(s)", len(local_result.found))
+    log.info("       │ Gaps          : %d slot(s)", len(local_result.gaps))
     for i, gap in enumerate(local_result.gaps, 1):
         log.info("       │   Gap %d: spatial=%s  temporal=%s  attrs=%s",
                  i, gap.spatial, gap.temporal, gap.attributes)
-
-    t1 = time.perf_counter()  # end of phase 1
-
-    kqml_turns    = 0
-    tokens_agent2 = 0
-    agent2_data: List[Dict] = []
-    kqml_exchanges: List[Dict] = []
-
-    # ── Step 4: KQML ask to Agent 2 (with retry) ─────────────────────────────
-    if local_result.gaps:
-        log.info("STEP 4 │ Gaps detected – sending KQML ask to Agent-2 ...")
-        log.info("       │ Missing slots to send: %d", len(local_result.gaps))
-        for attempt in range(1, 4):
-            try:
-                resp          = send_kqml_ask(local_result.gaps)
-                kqml_turns    = 1
-                agent2_data   = resp.get("found", [])
-                tokens_agent2 = resp.get("tokens_agent2", 0)
-                if "ask_message" in resp and "tell_message" in resp:
-                    kqml_exchanges.append({"ask": resp["ask_message"], "tell": resp["tell_message"]})
-                log.info("STEP 4 │ KQML tell received from Agent-2 (attempt %d)", attempt)
-                log.info("       │ Agent-2 found   : %d record(s)", len(agent2_data))
-                break
-            except Exception as exc:
-                log.warning("STEP 4 │ Agent-2 attempt %d failed – %s", attempt, exc)
-                if attempt < 3:
-                    _time.sleep(1.0 * attempt)
-                else:
-                    log.warning("STEP 4 │ Agent-2 unreachable after 3 attempts – gaps unresolved")
-    else:
-        log.info("STEP 4 │ Skipped (no gaps – Agent-2 not needed)")
-
-    t2 = time.perf_counter()  # end of phase 2
-
-    # ── Step 5: Merge results ─────────────────────────────────────────────────
-    log.info("STEP 5 │ Merging results ...")
-    merged = merge_results(
-        local_result.found,
-        agent2_data,
-        requested_states=params.spatial,
-        requested_years=params.temporal,
-        requested_attrs=params.attributes,
-    )
-    log.info("STEP 5 │ Done – %d total records", len(merged))
-
-    t3 = time.perf_counter()  # end of phase 3
+    log.info("       │ KQML turns    : %d", kqml_turns)
+    log.info("       │ Merged total  : %d record(s)", len(merged))
 
     # ── Split into three groups ───────────────────────────────────────────────
     attrs = params.attributes
@@ -320,29 +351,36 @@ def handle_query(body: UserQuery):
     completeness = round(present_pts / total_pts * 100, 1) if total_pts else 0.0
 
     # ── Provenance counts — single pass ──────────────────────────────────────
-    from_a1 = from_a2 = from_both = unavail = 0
+    from_local = from_peer = from_both = unavail = 0
     for r in merged:
         src = r.get("source", "")
-        if src == "Agent-1":    from_a1   += 1
-        elif src == "Agent-2":  from_a2   += 1
+        if src == AGENT_NAME:     from_local   += 1
+        elif src == PRIMARY_PEER: from_peer   += 1
         elif "+" in src:        from_both += 1
         elif src == "missing":  unavail   += 1
 
     log.info("       │ Groups  : complete=%d  partial=%d  missing=%d",
              len(complete_rows), len(partial_rows), len(missing_rows))
-    log.info("       │ Sources : A1=%d  A2=%d  both=%d  unavail=%d",
-             from_a1, from_a2, from_both, unavail)
+    log.info("       │ Sources : local=%d  peer=%d  both=%d  unavail=%d",
+             from_local, from_peer, from_both, unavail)
     log.info("       │ Data completeness: %.1f%%  (%d / %d points)",
              completeness, present_pts, total_pts)
+
+    # ── Totals across places, when asked for ─────────────────────────────────
+    totals = hint_years = None
+    if params.aggregate:
+        combined = _combined_totals(params, merged)
+        totals, hint_years = combined["totals"], combined["full_total_years"]
+        kqml_turns     += combined["kqml_turns"]
+        tokens_peer    += combined["tokens_peer"]
+        kqml_exchanges += combined["kqml_exchanges"]
+        local_result.queries.extend(combined["queries"])
 
     # ── Final status ──────────────────────────────────────────────────────────
     status = response_status(has_found=present_pts > 0,
                              has_missing=len(complete_rows) != len(merged))
 
-    phase1_ms = (t1 - t0) * 1000
-    phase2_ms = (t2 - t1) * 1000
-    phase3_ms = (t3 - t2) * 1000
-    total_ms  = (t3 - t0) * 1000
+    total_ms = (time.perf_counter() - t0) * 1000
 
     log.info(SEPARATOR)
     log.info("DONE   │ [%s] status=%s  complete=%d  partial=%d  missing=%d  %.0f ms",
@@ -357,16 +395,19 @@ def handle_query(body: UserQuery):
         "query_type":          params.query_type,
         "classify_tokens":     params.classify_tokens,
         "extract_tokens":      params.extract_tokens,
+        "classify_model":     params.classify_model,
+        "extract_model":      params.extract_model,
         "extracted_data":      params.extracted_data,
         "local_resolution": {
-            "states_queried":     params.spatial,
+            "places_queried":     params.spatial,
             "found_locally":      len(local_result.found),
             "gaps_found":         len(local_result.gaps),
             "gap_detail":         [
                 {"spatial": g.spatial, "temporal": g.temporal, "attributes": g.attributes}
                 for g in local_result.gaps
             ],
-            "sql_queries":        local_result.queries,
+            "gap_diagnosis":      local_result.diagnosis,
+            "sql_queries":        rel_queries + local_result.queries,
         },
         "parsed_spatial":      params.spatial,
         "parsed_temporal":     params.temporal,
@@ -376,9 +417,9 @@ def handle_query(body: UserQuery):
         "phase2_ms":           phase2_ms,
         "phase3_ms":           phase3_ms,
         "total_ms":            total_ms,
-        "tokens_agent1":       tokens_agent1,
-        "tokens_agent2":       tokens_agent2,
-        "tokens_total":        tokens_agent1 + tokens_agent2,
+        "tokens_local":       tokens_local,
+        "tokens_peer":       tokens_peer,
+        "tokens_total":        tokens_local + tokens_peer,
         "total_records":       len(merged),
         "total_data_points":   total_pts,
         "present_data_points": present_pts,
@@ -386,6 +427,8 @@ def handle_query(body: UserQuery):
         "complete_records":    len(complete_rows),
         "partial_records":     len(partial_rows),
         "empty_records":       len(missing_rows),
+        "totals":              totals,
+        "full_total_years":    hint_years,
         "status":              status,
     })
 
@@ -398,6 +441,7 @@ def handle_query(body: UserQuery):
             spatial=params.spatial,
             temporal=params.temporal,
             attributes=params.attributes,
+            entity_type=params.entity_type or DEFAULT_ENTITY_TYPE,
         ),
         data=DataGroups(
             complete=complete_rows,
@@ -416,8 +460,8 @@ def handle_query(body: UserQuery):
         ),
         provenance=Provenance(
             kqml_turns=kqml_turns,
-            records_from_agent_1=from_a1,
-            records_from_agent_2=from_a2,
+            records_local=from_local,
+            records_peer=from_peer,
             records_from_both=from_both,
             records_unavailable=unavail,
         ),
@@ -427,17 +471,42 @@ def handle_query(body: UserQuery):
             phase3_ms=round(phase3_ms, 1),
             total_ms=round(total_ms, 1),
             tokens=Tokens(
-                agent_1=tokens_agent1,
-                agent_2=tokens_agent2,
-                total=tokens_agent1 + tokens_agent2,
+                local=tokens_local,
+                peer=tokens_peer,
+                total=tokens_local + tokens_peer,
             ),
         ),
+        totals=totals,
+        full_total_years=hint_years,
     )
 
 
-def _handle_unrelated(params, raw_query: str, request_id: str, timestamp: str, t0: float, tokens_agent1: int):
+def _combined_totals(params, merged: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """The places' values combined per year (result/totals.py). When a year has
+    no full total, the same data path runs over a window of years
+    (settings.yaml total_hint_window_years, peer included) to name the years
+    that do. Returns the totals, those years, and what the extra lookup cost."""
+    totals = year_totals(merged, params.temporal, params.attributes, params.aggregate)
+    for t in totals:
+        log.info("       │ Total %s %s : %s%s", t["attribute"], t["year"], t["total"],
+                 f"  (missing: {', '.join(t['missing'])})" if t["missing"] else "")
+    out = {"totals": totals, "full_total_years": None, "kqml_turns": 0, "tokens_peer": 0,
+           "kqml_exchanges": [], "queries": []}
+    if any(t["total"] is None for t in totals):
+        first, last = min(params.temporal), max(params.temporal)
+        window = list(range(first - TOTAL_HINT_WINDOW_YEARS, last + TOTAL_HINT_WINDOW_YEARS + 1))
+        hint = answer_query(replace(params, query_type="DIRECT_LOOKUP", temporal=window))
+        out.update(full_total_years=full_total_years(hint.merged, params.attributes, params.aggregate),
+                   kqml_turns=hint.kqml_turns, tokens_peer=hint.tokens_peer,
+                   kqml_exchanges=hint.kqml_exchanges, queries=hint.local_result.queries)
+        log.info("       │ Full total available for: %s",
+                 out["full_total_years"] or f"no year within ±{TOTAL_HINT_WINDOW_YEARS}")
+    return out
+
+
+def _handle_unrelated(params, raw_query: str, request_id: str, timestamp: str, t0: float, tokens_local: int):
     """The query names no German state/city and asks for none of this system's
-    data — nothing to look up locally, nothing to send Agent-2. Rejected outright
+    data — nothing to look up locally, nothing to send the peer. Rejected outright
     rather than coerced into a meaningless DIRECT_LOOKUP."""
     total_ms = (time.perf_counter() - t0) * 1000
 
@@ -452,6 +521,8 @@ def _handle_unrelated(params, raw_query: str, request_id: str, timestamp: str, t
         "query_type":        "UNRELATED",
         "classify_tokens":   params.classify_tokens,
         "extract_tokens":    0,
+        "classify_model":     params.classify_model,
+        "extract_model":      params.extract_model,
         "extracted_data":    {},
         "local_resolution": {
             "note": "rejected before any local database lookup was attempted",
@@ -461,9 +532,9 @@ def _handle_unrelated(params, raw_query: str, request_id: str, timestamp: str, t
         "phase2_ms":         0.0,
         "phase3_ms":         0.0,
         "total_ms":          total_ms,
-        "tokens_agent1":     tokens_agent1,
-        "tokens_agent2":     0,
-        "tokens_total":      tokens_agent1,
+        "tokens_local":     tokens_local,
+        "tokens_peer":     0,
+        "tokens_total":      tokens_local,
         "total_records":     0,
         "total_data_points": 0,
         "present_data_points": 0,
@@ -477,24 +548,19 @@ def _handle_unrelated(params, raw_query: str, request_id: str, timestamp: str, t
     return {
         "request_id": request_id,
         "status":     "rejected",
-        "message": (
-            "This system only answers questions about German federal states and "
-            "cities: demographic data (population, marriages, live births), "
-            "geometry/shape, and spatial relationships or operations between them. "
-            "Your question doesn't fit any of those categories."
-        ),
+        "message": system_capabilities_description(),
         "query": {"raw": raw_query, "type": "UNRELATED"},
         "performance": {
             "phase1_ms": round(total_ms, 1),
             "phase2_ms": 0.0,
             "phase3_ms": 0.0,
             "total_ms":  round(total_ms, 1),
-            "tokens": {"agent_1": tokens_agent1, "agent_2": 0, "total": tokens_agent1},
+            "tokens": {"local": tokens_local, "peer": 0, "total": tokens_local},
         },
     }
 
 
-def _handle_needs_year(params, raw_query: str, request_id: str, timestamp: str, t0: float, tokens_agent1: int):
+def _handle_needs_year(params, raw_query: str, request_id: str, timestamp: str, t0: float, tokens_local: int):
     """The query asked for data (population/marriages/live_births) but named
     or implied no year. Guessing one used to mean a question about 1985
     silently got answered with 2021's figures instead - a wrong answer with
@@ -514,6 +580,8 @@ def _handle_needs_year(params, raw_query: str, request_id: str, timestamp: str, 
         "query_type":        "NEEDS_YEAR",
         "classify_tokens":   params.classify_tokens,
         "extract_tokens":    params.extract_tokens,
+        "classify_model":     params.classify_model,
+        "extract_model":      params.extract_model,
         "extracted_data":    params.extracted_data,
         "local_resolution": {
             "note": "rejected before any local database lookup was attempted "
@@ -524,9 +592,9 @@ def _handle_needs_year(params, raw_query: str, request_id: str, timestamp: str, 
         "phase2_ms":         0.0,
         "phase3_ms":         0.0,
         "total_ms":          total_ms,
-        "tokens_agent1":     tokens_agent1,
-        "tokens_agent2":     0,
-        "tokens_total":      tokens_agent1,
+        "tokens_local":     tokens_local,
+        "tokens_peer":     0,
+        "tokens_total":      tokens_local,
         "total_records":     0,
         "total_data_points": 0,
         "present_data_points": 0,
@@ -553,105 +621,50 @@ def _handle_needs_year(params, raw_query: str, request_id: str, timestamp: str, 
             "phase2_ms": 0.0,
             "phase3_ms": 0.0,
             "total_ms":  round(total_ms, 1),
-            "tokens": {"agent_1": tokens_agent1, "agent_2": 0, "total": tokens_agent1},
+            "tokens": {"local": tokens_local, "peer": 0, "total": tokens_local},
         },
     }
 
 
 def _handle_geometry(params, raw_query: str, request_id: str,
-                     timestamp: str, t0: float, tokens_agent1: int):
-    """Handle GEOMETRY_LOOKUP queries — resolve locally then ask Agent-2 if missing."""
+                     timestamp: str, t0: float, tokens_local: int):
+    """Handle GEOMETRY_LOOKUP queries — resolve locally then ask the peer if missing."""
     entities = params.entities or []
     if not entities:
         return {"request_id": request_id, "status": "error",
                 "message": "No entities found in geometry query.",
                 "performance": {"phase1_ms": round((time.perf_counter()-t0)*1000,1),
                                 "phase2_ms":0,"phase3_ms":0,"total_ms":0,
-                                "tokens":{"agent_1":tokens_agent1,"agent_2":0,"total":tokens_agent1}}}
+                                "tokens":{"local":tokens_local,"peer":0,"total":tokens_local}}}
     log.info("GEOM   │ Resolving %d entity/entities: %s", len(entities), entities)
 
-    # Build slots for all requested entities
-    slots = [
-        MessageFactory.missing_geometry_slot(
-            spatial_entity=e["entity_name"],
-            entity_type=e["entity_type"],
-        )
-        for e in entities
-    ]
-
-    # Try local DB first
+    # Scenarios 9-12: SqlWriter fetches our shapes, the gap (no row, or row
+    # with a NULL shape) goes to Agent-2 in one :missing-geometries ask.
     sql_queries: List[str] = []
-    found_local, still_missing = resolve_geometries(slots, queries=sql_queries)
-    local_names = {fg.spatial_entity for fg in found_local}
+    exchange = Exchange()
+    pairs = [(e["entity_name"], e["entity_type"]) for e in entities]
+    shapes, still_missing = get_shapes(pairs, sql_queries, exchange)
+    kqml_turns     = exchange.kqml_turns
+    tokens_peer  = exchange.tokens_peer
+    kqml_exchanges = exchange.messages
 
-    t1 = time.perf_counter()
-
-    # Ask Agent-2 for anything not found locally
-    found_remote = []
-    kqml_turns   = 0
-    tokens_agent2 = 0
-    kqml_exchanges: List[Dict] = []
-    if still_missing:
-        log.info("GEOM   │ %d missing locally — asking Agent-2 ...", len(still_missing))
-        try:
-            resp          = send_kqml_geometry_ask(still_missing)
-            found_remote  = resp.get("found", [])
-            kqml_turns    = 1
-            if "ask_message" in resp and "tell_message" in resp:
-                kqml_exchanges.append({"ask": resp["ask_message"], "tell": resp["tell_message"]})
-            log.info("GEOM   │ Agent-2 returned %d geometry result(s)", len(found_remote))
-        except Exception as exc:
-            log.warning("GEOM   │ Agent-2 unreachable — %s", exc)
-
-    t2 = time.perf_counter()
-
-    # Index found geometries by spatial_entity name (case-insensitive)
-    local_index  = {fg.spatial_entity.lower(): fg for fg in found_local}
-    remote_index = {fg.spatial_entity.lower(): fg for fg in found_remote}
-
-    def _find_result(requested_name: str):
-        """Return (FoundGeometrySlot, source) or (None, 'not_found')."""
-        # The gazetteer supplies the database's own spelling; the name as asked
-        # for is kept as a fallback in case the reply used that form.
-        variants = list(dict.fromkeys(filter(None, [
-            normalize_entity_name(requested_name, "city"),
-            requested_name,
-        ])))
-        for v in variants:
-            key = v.lower()
-            if key in local_index:
-                return local_index[key], "Agent-1"
-            if key in remote_index:
-                return remote_index[key], "Agent-2"
-        return None, "not_found"
-
-    # Build result list preserving request order
     geometries = []
-    for e in entities:
-        fg, source = _find_result(e["entity_name"])
-        if fg is not None:
-            geometries.append({
-                "entity_name": fg.spatial_entity,
-                "entity_type": fg.entity_type,
-                "wkt":         fg.geometry,
-                "srid":        fg.srid,
-                "source":      source,
-            })
+    for pair in pairs:
+        shape = shapes.get(pair)
+        if shape is not None:
+            geometries.append({"entity_name": shape.entity_name, "entity_type": shape.entity_type,
+                               "wkt": shape.wkt, "srid": shape.srid, "source": shape.source})
         else:
-            geometries.append({
-                "entity_name": e["entity_name"],
-                "entity_type": e["entity_type"],
-                "wkt":         None,
-                "srid":        None,
-                "source":      "not_found",
-            })
+            geometries.append({"entity_name": pair[0], "entity_type": pair[1], "wkt": None, "srid": None,
+                               "source": "not_found", "miss_mode_local": still_missing.get(pair)})
 
-    t3 = time.perf_counter()  # end of phase 3 (merge / index / result-list build)
-
-    phase1_ms = (t1 - t0) * 1000
-    phase2_ms = (t2 - t1) * 1000
-    phase3_ms = (t3 - t2) * 1000
+    t3 = time.perf_counter()
+    phase1_ms = exchange.local_ms
+    phase2_ms = exchange.peer_ms
     total_ms  = (t3 - t0) * 1000
+    phase3_ms = max(total_ms - phase1_ms - phase2_ms, 0.0)
+    local_names = sorted(s.entity_name for s in shapes.values() if s.source == AGENT_NAME)
+    missing_here = [name for (name, _t) in pairs if (name, _t) not in shapes or shapes[(name, _t)].source != AGENT_NAME]
 
     found_count   = sum(1 for g in geometries if g["wkt"] is not None)
     missing_count = len(geometries) - found_count
@@ -670,11 +683,13 @@ def _handle_geometry(params, raw_query: str, request_id: str,
         "query_type":        "GEOMETRY_LOOKUP",
         "classify_tokens":   params.classify_tokens,
         "extract_tokens":    params.extract_tokens,
+        "classify_model":     params.classify_model,
+        "extract_model":      params.extract_model,
         "extracted_data":    params.extracted_data,
         "local_resolution": {
             "entities_requested": [e["entity_name"] for e in entities],
-            "found_locally":      sorted(local_names),
-            "still_missing_after_local_db": [m.spatial_entity for m in still_missing],
+            "found_locally":      local_names,
+            "still_missing_after_local_db": missing_here,
             "sql_queries":        sql_queries,
         },
         "kqml_exchanges":    kqml_exchanges,
@@ -682,9 +697,9 @@ def _handle_geometry(params, raw_query: str, request_id: str,
         "phase2_ms":         phase2_ms,
         "phase3_ms":         phase3_ms,
         "total_ms":          total_ms,
-        "tokens_agent1":     tokens_agent1,
-        "tokens_agent2":     tokens_agent2,
-        "tokens_total":      tokens_agent1 + tokens_agent2,
+        "tokens_local":     tokens_local,
+        "tokens_peer":     tokens_peer,
+        "tokens_total":      tokens_local + tokens_peer,
         "total_records":     len(geometries),
         "total_data_points": len(geometries),
         "present_data_points": found_count,
@@ -715,9 +730,9 @@ def _handle_geometry(params, raw_query: str, request_id: str,
             "phase3_ms": round(phase3_ms, 1),
             "total_ms":  round(total_ms, 1),
             "tokens": {
-                "agent_1": tokens_agent1,
-                "agent_2": tokens_agent2,
-                "total":   tokens_agent1 + tokens_agent2,
+                "local": tokens_local,
+                "peer": tokens_peer,
+                "total":   tokens_local + tokens_peer,
             },
         },
     }
@@ -741,367 +756,233 @@ _AREA_GEOMETRY_TYPES = {"POLYGON", "MULTIPOLYGON"}
 
 
 def _handle_spatial_operation(params, raw_query: str, request_id: str,
-                              timestamp: str, t0: float, tokens_agent1: int):
-    """Scenarios 13-16 (Union/Intersection/Difference/SymDifference) and 20
-    (Buffer+Within over NAMED targets). Every entity involved is named, so this
-    resolves each one's geometry exactly like GEOMETRY_LOOKUP (locally, or via a
-    normal :missing-geometries ask to the peer), checks SRID agreement, and only
-    then runs the operation locally — the operation itself is never missing
-    (Section 3.5), only an input can be."""
-    operation   = params.operation
-    entity_type = params.entity_type or "state"
-    names       = params.spatial or []
+                              timestamp: str, t0: float, tokens_local: int):
+    """Scenarios 13-16 (Union/Intersection/Difference/SymDifference) and the
+    named-target BufferWithin. Every input is named, so its shape is fetched
+    like GEOMETRY_LOOKUP (locally, or via a :missing-geometries ask), the SRIDs
+    are checked, and only then does the LLM-written operation SQL run here —
+    the operation itself is never missing (Section 3.5), only an input can be."""
+    operation = params.operation
+    names     = params.spatial or []
 
     if not operation or len(names) < 2:
         return {"request_id": request_id, "status": "error",
                 "message": "SPATIAL_OPERATION requires an operation and at least two named entities.",
                 "performance": {"phase1_ms": round((time.perf_counter()-t0)*1000, 1),
                                 "phase2_ms": 0, "phase3_ms": 0, "total_ms": 0,
-                                "tokens": {"agent_1": tokens_agent1, "agent_2": 0, "total": tokens_agent1}}}
+                                "tokens": {"local": tokens_local, "peer": 0, "total": tokens_local}}}
 
-    log.info("SPOP   │ Operation: %s  entities=%s  entity_type=%s", operation, names, entity_type)
+    log.info("SPOP   │ Operation: %s  entities=%s", operation, names)
 
-    # ── Resolve every named entity's geometry, locally first ──────────────────
     sql_queries: List[str] = []
-    resolved: Dict[str, Dict] = {}
-    still_missing: List[str] = []
-    for name in names:
-        g = resolve_named_geometry(name, entity_type, queries=sql_queries)
-        if g is not None:
-            resolved[name] = g
-        else:
-            still_missing.append(name)
-
-    t1 = time.perf_counter()
-
-    # ── Ask the peer for whatever wasn't held locally, exactly like GEOMETRY_LOOKUP ──
-    kqml_turns    = 0
-    tokens_agent2 = 0
-    kqml_exchanges: List[Dict] = []
-    sources: Dict[str, str] = {n: "Agent-1" for n in resolved}
-    if still_missing:
-        log.info("SPOP   │ %d entity/entities missing locally — asking Agent-2 ...", len(still_missing))
-        # A BufferWithin reference is often a city while its targets are states
-        # (Scenario 20), so guess per-name from the state gazetteer rather than
-        # trusting one entity_type for the whole operation.
-        from ..pipeline.query_parser import GERMAN_STATES
-        slots = [
-            MessageFactory.missing_geometry_slot(
-                spatial_entity=n, entity_type=("state" if n in GERMAN_STATES else "city"),
-            )
-            for n in still_missing
-        ]
-        try:
-            resp = send_kqml_geometry_ask(slots)
-            kqml_turns = 1
-            if "ask_message" in resp and "tell_message" in resp:
-                kqml_exchanges.append({"ask": resp["ask_message"], "tell": resp["tell_message"]})
-            for fg in resp.get("found", []):
-                resolved[fg.spatial_entity] = {"name": fg.spatial_entity, "wkt": fg.geometry, "srid": fg.srid}
-                sources[fg.spatial_entity] = "Agent-2"
-            log.info("SPOP   │ Agent-2 returned %d geometry/geometries", len(resp.get("found", [])))
-        except Exception as exc:
-            log.warning("SPOP   │ Agent-2 unreachable — %s", exc)
-
-    t2 = time.perf_counter()
-
-    local_resolution = {
-        "operation":           operation,
-        "entities_requested":  names,
-        "resolved_locally":    [n for n, s in sources.items() if s == "Agent-1"],
-        "still_missing_after_local_db": still_missing,
-        "sql_queries":         sql_queries,
-    }
-
-    unresolved = [n for n in names if n not in resolved]
-    if unresolved:
-        log.warning("SPOP   │ Still unresolved: %s — cannot run operation", unresolved)
-        t3 = time.perf_counter()
-        total_ms = (t3 - t0) * 1000
-        log_evaluation_metrics({
-            "request_id": request_id, "timestamp": timestamp, "query": raw_query,
-            "query_type": "SPATIAL_OPERATION",
-            "classify_tokens": params.classify_tokens, "extract_tokens": params.extract_tokens,
-            "extracted_data": params.extracted_data, "local_resolution": local_resolution,
-            "kqml_exchanges": kqml_exchanges,
-            "phase1_ms": (t1 - t0) * 1000, "phase2_ms": (t2 - t1) * 1000, "phase3_ms": 0.0,
-            "total_ms": total_ms,
-            "tokens_agent1": tokens_agent1, "tokens_agent2": tokens_agent2,
-            "tokens_total": tokens_agent1 + tokens_agent2,
-            "total_records": len(names), "total_data_points": len(names),
-            "present_data_points": len(names) - len(unresolved), "missing_data_points": len(unresolved),
-            "complete_records": 0, "partial_records": 0, "empty_records": len(unresolved),
-            "status": response_status(has_found=False, has_missing=True),
-        })
-        return {
-            "request_id": request_id, "status": response_status(has_found=False, has_missing=True),
-            "query": {"raw": raw_query, "type": "SPATIAL_OPERATION", "operation": operation, "spatial": names},
-            "still_missing": unresolved,
-            "performance": {
-                "phase1_ms": round((t1 - t0) * 1000, 1), "phase2_ms": round((t2 - t1) * 1000, 1),
-                "phase3_ms": 0.0, "total_ms": round(total_ms, 1),
-                "tokens": {"agent_1": tokens_agent1, "agent_2": tokens_agent2,
-                           "total": tokens_agent1 + tokens_agent2},
-            },
-        }
-
-    # ── Run the operation locally, now that every input is present ────────────
+    exchange = Exchange()
+    error: Optional[str] = None
     try:
-        if operation == "Union":
-            result = fold_union([resolved[n] for n in names], queries=sql_queries)
-            payload = {"result": {"wkt": result["wkt"], "srid": result["srid"],
-                                  "geometry_type": _wkt_geometry_type(result["wkt"])}}
-        elif operation in ("Intersection", "Difference", "SymDifference"):
-            # Order matters for Difference (first minus second); the other two
-            # are symmetric, but the named order is preserved regardless.
-            result = execute_operation(operation, resolved[names[0]], resolved[names[1]], queries=sql_queries)
-            geometry_type = _wkt_geometry_type(result["wkt"])
-            payload = {"result": {"wkt": result["wkt"], "srid": result["srid"],
-                                  "geometry_type": geometry_type}}
-            if operation == "Intersection":
-                # A correct intersection can come back as a line (two states
-                # only touch) or empty (they don't touch at all) rather than a
-                # polygon (a real overlap) - Scenario 14's own example. All
-                # three are valid, complete answers; only the last one means
-                # any land is actually shared, so that reading is spelled out
-                # rather than left for the WKT prefix to imply.
-                has_area = geometry_type in _AREA_GEOMETRY_TYPES
-                payload["result"]["has_shared_area"] = has_area
-                if not has_area:
-                    payload["note"] = (
-                        f"{names[0]} and {names[1]} share no area"
-                        + (f" — they meet only along a boundary ({geometry_type})."
-                           if geometry_type in ("LINESTRING", "MULTILINESTRING")
-                           else " — their boundaries do not touch at all."
-                           if geometry_type in ("GEOMETRYCOLLECTION", "EMPTY", "POINT", "MULTIPOINT")
-                           else ".")
-                    )
-        elif operation == "BufferWithin":
-            ref = resolved[names[0]]
-            targets = [resolved[n] for n in names[1:]]
-            matches = targets_within_buffer(ref, params.distance_km or 100.0, targets, queries=sql_queries)
-            payload = {"reference": names[0], "distance_km": params.distance_km or 100.0,
-                       "targets": matches}
-        else:
-            raise ValueError(f"Unknown operation {operation!r}")
-    except ValueError as exc:
-        # SRID mismatch or similar — a real error, not a gap.
+        outcome = run_operation(params, sql_queries, exchange)
+    except ValueError as exc:                   # SRID mismatch or unusable SQL — a real error, not a gap
         log.error("SPOP   │ Operation failed: %s", exc)
-        t3 = time.perf_counter()
-        total_ms = (t3 - t0) * 1000
-        log_evaluation_metrics({
-            "request_id": request_id, "timestamp": timestamp, "query": raw_query,
-            "query_type": "SPATIAL_OPERATION",
-            "classify_tokens": params.classify_tokens, "extract_tokens": params.extract_tokens,
-            "extracted_data": params.extracted_data, "local_resolution": local_resolution,
-            "kqml_exchanges": kqml_exchanges,
-            "phase1_ms": (t1-t0)*1000, "phase2_ms": (t2-t1)*1000, "phase3_ms": 0.0,
-            "total_ms": total_ms,
-            "tokens_agent1": tokens_agent1, "tokens_agent2": tokens_agent2,
-            "tokens_total": tokens_agent1 + tokens_agent2,
-            "total_records": len(names), "total_data_points": len(names),
-            "present_data_points": 0, "missing_data_points": len(names),
-            "complete_records": 0, "partial_records": 0, "empty_records": len(names),
-            "status": "error",
-        })
-        return {"request_id": request_id, "status": "error", "message": str(exc),
-                "performance": {"phase1_ms": round((t1-t0)*1000,1), "phase2_ms": round((t2-t1)*1000,1),
-                                "phase3_ms": 0.0, "total_ms": round(total_ms,1),
-                                "tokens": {"agent_1": tokens_agent1, "agent_2": tokens_agent2,
-                                           "total": tokens_agent1 + tokens_agent2}}}
+        outcome, error = {"shapes": {}, "missing": {}, "result": None}, str(exc)
 
-    t3 = time.perf_counter()
-    phase1_ms = (t1 - t0) * 1000
-    phase2_ms = (t2 - t1) * 1000
-    phase3_ms = (t3 - t2) * 1000
-    total_ms  = (t3 - t0) * 1000
+    shapes, missing, result = outcome["shapes"], outcome["missing"], outcome["result"]
+    sources = {s.entity_name: s.source for s in shapes.values()}
+    unresolved = sorted({name for (name, _t) in missing})
+
+    # "...and give me its population for 2017": the new shape's data — the
+    # places' values fetched (peer included) and combined per year.
+    data_part: Optional[Dict[str, Any]] = None
+    if params.attributes:
+        answered = answer_query(replace(params, query_type="DIRECT_LOOKUP"))
+        combined = _combined_totals(params, answered.merged)
+        data_part = {"data": answered.merged, "totals": combined["totals"]}
+        if combined["full_total_years"] is not None:
+            data_part["full_total_years"] = combined["full_total_years"]
+        exchange.kqml_turns  += answered.kqml_turns + combined["kqml_turns"]
+        exchange.tokens_peer += answered.tokens_peer + combined["tokens_peer"]
+        exchange.messages.extend(answered.kqml_exchanges + combined["kqml_exchanges"])
+        sql_queries.extend(answered.local_result.queries + combined["queries"])
+    totals_missing = bool(data_part and any(t["total"] is None for t in data_part["totals"]))
+    totals_found = bool(data_part and any(t["total"] is not None for t in data_part["totals"]))
+
+    total_ms  = (time.perf_counter() - t0) * 1000
+    phase1_ms = exchange.local_ms
+    phase2_ms = exchange.peer_ms
+    phase3_ms = max(total_ms - phase1_ms - phase2_ms, 0.0)
+
+    if error:
+        status = "error"
+    elif result is None:
+        status = response_status(has_found=totals_found, has_missing=True)
+    else:
+        status = response_status(has_found=True, has_missing=totals_missing)
+
+    payload: Dict[str, Any] = {}
+    if result is not None and operation == "BufferWithin":
+        payload = result
+    elif result is not None:
+        geometry_type = _wkt_geometry_type(result["wkt"])
+        payload = {"result": {"wkt": result["wkt"], "srid": result["srid"], "geometry_type": geometry_type}}
+        if operation == "Intersection":
+            # Two neighbouring states meet along a line and share no area
+            # (Scenario 14) — a correct, complete answer, spelled out here.
+            has_area = geometry_type in _AREA_GEOMETRY_TYPES
+            payload["result"]["has_shared_area"] = has_area
+            if not has_area:
+                payload["note"] = (
+                    f"{names[0]} and {names[1]} share no area"
+                    + (f" — they meet only along a boundary ({geometry_type})."
+                       if geometry_type in ("LINESTRING", "MULTILINESTRING")
+                       else " — their boundaries do not touch at all."
+                       if geometry_type in ("GEOMETRYCOLLECTION", "EMPTY", "POINT", "MULTIPOINT")
+                       else ".")
+                )
+
+
+
+    # "...and which cities lie inside it?" — same shape of answer as the
+    # Scenario 20 zone search: ours and Agent-2's, each tagged with its source.
+    found = outcome.get("matches")
+    if found is not None:
+        payload["matches"] = _zone_matches(found["local"] + found["remote"])
+        payload["summary"] = {"total": len(payload["matches"]), "from_local": len(found["local"]),
+                              "from_peer": len(found["remote"])}
+    if data_part:
+        payload.update(data_part)
 
     log.info(SEPARATOR)
-    log.info("DONE   │ [%s] SPATIAL_OPERATION op=%s status=complete  %.0f ms",
-             request_id, operation, total_ms)
+    log.info("DONE   │ [%s] SPATIAL_OPERATION op=%s status=%s  %.0f ms", request_id, operation, status, total_ms)
     log.info(SEPARATOR)
 
+    found_count = len(names) - len(unresolved)
     log_evaluation_metrics({
         "request_id": request_id, "timestamp": timestamp, "query": raw_query,
         "query_type": "SPATIAL_OPERATION",
         "classify_tokens": params.classify_tokens, "extract_tokens": params.extract_tokens,
+        "classify_model": params.classify_model, "extract_model": params.extract_model,
         "extracted_data": params.extracted_data,
-        "local_resolution": {**local_resolution, "sources": sources},
-        "kqml_exchanges": kqml_exchanges,
+        "local_resolution": {
+            "operation":          operation,
+            "entities_requested": names,
+            "target_entity":      params.target_entity,
+            "matches_found":      len(payload.get("matches", [])),
+            "attributes":         params.attributes,
+            "temporal":           params.temporal,
+            "sources":            sources,
+            "still_missing":      unresolved,
+            "error":              error,
+            "sql_queries":        sql_queries,
+        },
+        "kqml_exchanges": exchange.messages,
         "phase1_ms": phase1_ms, "phase2_ms": phase2_ms, "phase3_ms": phase3_ms, "total_ms": total_ms,
-        "tokens_agent1": tokens_agent1, "tokens_agent2": tokens_agent2,
-        "tokens_total": tokens_agent1 + tokens_agent2,
+        "tokens_local": tokens_local, "tokens_peer": exchange.tokens_peer,
+        "tokens_total": tokens_local + exchange.tokens_peer,
         "total_records": len(names), "total_data_points": len(names),
-        "present_data_points": len(names), "missing_data_points": 0,
-        "complete_records": len(names), "partial_records": 0, "empty_records": 0,
-        "status": response_status(has_found=True, has_missing=False),
+        "present_data_points": found_count, "missing_data_points": len(unresolved),
+        "complete_records": found_count if result is not None else 0,
+        "partial_records": 0, "empty_records": len(unresolved),
+        "totals": data_part["totals"] if data_part else None,
+        "full_total_years": data_part.get("full_total_years") if data_part else None,
+        "status": status,
     })
 
-    return {
+    response: Dict[str, Any] = {
         "request_id": request_id,
-        "status":     response_status(has_found=True, has_missing=False),
-        "query": {
-            "raw":       raw_query,
-            "type":      "SPATIAL_OPERATION",
-            "operation": operation,
-            "spatial":   names,
-            "sources":   sources,
-        },
+        "status":     status,
+        "query": {"raw": raw_query, "type": "SPATIAL_OPERATION", "operation": operation,
+                  "spatial": names, "target_entity": params.target_entity, "sources": sources,
+                  **({"temporal": params.temporal, "attributes": params.attributes} if params.attributes else {})},
         **payload,
         "performance": {
-            "phase1_ms": round(phase1_ms, 1),
-            "phase2_ms": round(phase2_ms, 1),
-            "phase3_ms": round(phase3_ms, 1),
-            "total_ms":  round(total_ms, 1),
-            "tokens": {
-                "agent_1": tokens_agent1,
-                "agent_2": tokens_agent2,
-                "total":   tokens_agent1 + tokens_agent2,
-            },
+            "phase1_ms": round(phase1_ms, 1), "phase2_ms": round(phase2_ms, 1),
+            "phase3_ms": round(phase3_ms, 1), "total_ms": round(total_ms, 1),
+            "tokens": {"local": tokens_local, "peer": exchange.tokens_peer,
+                       "total": tokens_local + exchange.tokens_peer},
         },
     }
+    if unresolved:
+        response["still_missing"] = unresolved
+    if error:
+        response["message"] = error
+    return response
+
+
+def _zone_matches(found) -> List[Dict[str, Any]]:
+    """Places found inside a zone, in response form, sorted by name. Each
+    carries its own entity_type, so the response never assumes cities."""
+    return sorted(
+        [{"name": m.entity_name, "entity_type": m.entity_type, "wkt": m.wkt, "srid": m.srid, "source": m.source}
+         for m in found],
+        key=lambda m: m["name"],
+    )
 
 
 def _handle_relationship_buffer(params, raw_query: str, request_id: str,
-                                timestamp: str, t0: float, tokens_agent1: int):
-    """Scenario 21: which cities lie within N km of a reference city. The targets
-    cannot be named in advance, so a buffer zone is built once and sent to the
-    peer as a shape to test its own catalogue against, rather than a named ask."""
-    ref_city    = params.spatial[0] if params.spatial else None
-    distance_km = params.distance_km or 100.0
-
-    if not ref_city:
+                                timestamp: str, t0: float, tokens_local: int):
+    """Scenario 20: which members of a zone-searchable type (cities, today)
+    lie within N km of a place. They are the answer, not the input, so they
+    cannot be named in a request: the zone is built here, tested against our
+    own table, then sent to the peer to test its own (query delegation)."""
+    if not params.spatial:
         return {"request_id": request_id, "status": "error",
-                "message": "No reference city found in spatial-operation query.",
+                "message": "No reference place found in the query.",
                 "performance": {"phase1_ms": round((time.perf_counter()-t0)*1000, 1),
                                 "phase2_ms": 0, "phase3_ms": 0, "total_ms": 0,
-                                "tokens": {"agent_1": tokens_agent1, "agent_2": 0, "total": tokens_agent1}}}
+                                "tokens": {"local": tokens_local, "peer": 0, "total": tokens_local}}}
 
-    log.info("SPOP   │ Buffer query: %s within %s km", ref_city, distance_km)
+    log.info("SPOP   │ Buffer query: %s within %s km%s", params.spatial[0], params.distance_km,
+             f", direction {params.direction}" if params.direction else "")
 
-    kqml_turns    = 0
-    tokens_agent2 = 0
-    kqml_exchanges: List[Dict] = []
     sql_queries: List[str] = []
-
-    # ── Resolve the reference point, and build the buffer around it ───────────
-    buffer = build_city_buffer(ref_city, distance_km, queries=sql_queries)
-    ref_source = "Agent-1"
-    if buffer is None:
-        # Not held locally — ask the peer for just the reference point (a normal
-        # named geometry ask), then build the buffer from that point ourselves.
-        log.info("SPOP   │ %r not held locally — resolving reference point from Agent-2 ...", ref_city)
-        from kqml_messaging import MessageFactory as _MF
-        slot = _MF.missing_geometry_slot(spatial_entity=ref_city, entity_type="city")
-        resp = send_kqml_geometry_ask([slot])
-        if "ask_message" in resp and "tell_message" in resp:
-            kqml_exchanges.append({"ask": resp["ask_message"], "tell": resp["tell_message"]})
-        found = resp.get("found", [])
-        if not found:
-            log.warning("SPOP   │ Reference city %r not found anywhere — cannot build buffer", ref_city)
-            t1 = t2 = t3 = time.perf_counter()
-            total_ms = (t3 - t0) * 1000
-            log_evaluation_metrics({
-                "request_id": request_id, "timestamp": timestamp, "query": raw_query,
-                "query_type": "SPATIAL_RELATIONSHIP_BUFFER",
-                "classify_tokens": params.classify_tokens, "extract_tokens": params.extract_tokens,
-                "extracted_data": params.extracted_data,
-                "local_resolution": {
-                    "reference_city": ref_city, "distance_km": distance_km,
-                    "note": "reference city not held locally, and not found on the peer either",
-                    "sql_queries": sql_queries,
-                },
-                "kqml_exchanges": kqml_exchanges,
-                "phase1_ms": (t1-t0)*1000, "phase2_ms": 0.0, "phase3_ms": 0.0, "total_ms": total_ms,
-                "tokens_agent1": tokens_agent1, "tokens_agent2": 0, "tokens_total": tokens_agent1,
-                "total_records": 0, "total_data_points": 0, "present_data_points": 0,
-                "missing_data_points": 0, "complete_records": 0, "partial_records": 0,
-                "empty_records": 0, "status": response_status(has_found=False, has_missing=True),
-            })
-            return {
-                "request_id": request_id, "status": response_status(has_found=False, has_missing=True),
-                "query": {"raw": raw_query, "type": "SPATIAL_RELATIONSHIP_BUFFER",
-                          "reference_city": ref_city, "distance_km": distance_km},
-                "cities": [],
-                "summary": {"total": 0, "found": 0},
-                "performance": {"phase1_ms": round((t1-t0)*1000, 1), "phase2_ms": 0, "phase3_ms": 0,
-                                "total_ms": round(total_ms, 1),
-                                "tokens": {"agent_1": tokens_agent1, "agent_2": 0, "total": tokens_agent1}},
-            }
-        fg = found[0]
-        buffer = buffer_from_point(fg.geometry, fg.srid, distance_km, queries=sql_queries)
-        buffer["ref_name"] = fg.spatial_entity
-        ref_source = "Agent-2"
-        kqml_turns = 1
-
-    ref_name = buffer["ref_name"]
-    wkt, srid = buffer["wkt"], buffer["srid"]
-
-    t1 = time.perf_counter()
-
-    # ── Test our own catalogue first ───────────────────────────────────────────
-    local_matches = cities_within_buffer(wkt, srid, exclude=[ref_name], queries=sql_queries)
-    log.info("SPOP   │ Local catalogue matches: %d", len(local_matches))
-
-    # ── Send the buffer to Agent-2 to test its own catalogue ──────────────────
-    remote_matches = []
-    exclude = [ref_name] + [fg.spatial_entity for fg in local_matches]
+    exchange = Exchange()
+    error: Optional[str] = None
     try:
-        resp = send_kqml_city_buffer_ask(wkt, srid, exclude)
-        remote_matches = resp.get("found", [])
-        kqml_turns = 1
-        if "ask_message" in resp and "tell_message" in resp:
-            kqml_exchanges.append({"ask": resp["ask_message"], "tell": resp["tell_message"]})
-        log.info("SPOP   │ Agent-2 catalogue matches: %d", len(remote_matches))
-    except Exception as exc:
-        log.warning("SPOP   │ Agent-2 unreachable — %s", exc)
+        outcome = buffer_query(params, sql_queries, exchange)
+    except ValueError as exc:                   # unusable SQL twice — a real error, not a gap
+        log.error("SPOP   │ Zone search failed: %s", exc)
+        error = str(exc).split("\n[SQL:")[0]
+        outcome = {"reference": None, "local": [], "remote": [], "distance_km": params.distance_km,
+                   "direction": params.direction, "target_entity": params.target_entity}
+    ref, local, remote = outcome["reference"], outcome["local"], outcome["remote"]
+    distance_km, target = outcome["distance_km"], outcome["target_entity"]
+    matches = _zone_matches(local + remote)
 
-    t2 = time.perf_counter()
+    total_ms  = (time.perf_counter() - t0) * 1000
+    phase1_ms = exchange.local_ms
+    phase2_ms = exchange.peer_ms
+    phase3_ms = max(total_ms - phase1_ms - phase2_ms, 0.0)
 
-    cities = [
-        {"city_name": fg.spatial_entity, "wkt": fg.geometry, "srid": fg.srid, "source": "Agent-1"}
-        for fg in local_matches
-    ] + [
-        {"city_name": fg.spatial_entity, "wkt": fg.geometry, "srid": fg.srid, "source": "Agent-2"}
-        for fg in remote_matches
-    ]
-    cities.sort(key=lambda c: c["city_name"])
-
-    t3 = time.perf_counter()
-    phase1_ms = (t1 - t0) * 1000
-    phase2_ms = (t2 - t1) * 1000
-    phase3_ms = (t3 - t2) * 1000
-    total_ms  = (t3 - t0) * 1000
-
-    status = response_status(has_found=bool(cities), has_missing=not cities)
+    if ref is None:
+        log.warning("SPOP   │ Reference place %r held by neither agent — no zone can be built", params.spatial[0])
+    status = ("error" if error else
+              response_status(has_found=bool(matches), has_missing=ref is None or not matches))
 
     log.info(SEPARATOR)
-    log.info("DONE   │ [%s] spatial-operation status=%s  found=%d  %.0f ms",
-             request_id, status, len(cities), total_ms)
+    log.info("DONE   │ [%s] buffer status=%s  found=%d  %.0f ms", request_id, status, len(matches), total_ms)
     log.info(SEPARATOR)
 
     log_evaluation_metrics({
         "request_id": request_id, "timestamp": timestamp, "query": raw_query,
         "query_type": "SPATIAL_RELATIONSHIP_BUFFER",
         "classify_tokens": params.classify_tokens, "extract_tokens": params.extract_tokens,
+        "classify_model": params.classify_model, "extract_model": params.extract_model,
         "extracted_data": params.extracted_data,
         "local_resolution": {
-            "reference_city":     ref_name,
-            "reference_source":   ref_source,
-            "distance_km":        distance_km,
-            "local_catalogue_matches": len(local_matches),
-            "note": "candidate cities cannot be named in advance — a buffer zone is built "
-                    "once, tested against this agent's own catalogue, then sent to the peer "
-                    "as a :spatial-query to test its catalogue too",
+            "reference":        ref.entity_name if ref else params.spatial[0],
+            "reference_source": ref.source if ref else "not_found",
+            "distance_km":      distance_km,
+            "direction":        outcome["direction"],
+            "target_entity":    target,
+            "local_catalogue_matches": len(local),
+            "note": "the matches cannot be named in advance — the zone is built once, "
+                    f"tested against this agent's table, then sent to {PRIMARY_PEER} to test its own",
             "sql_queries": sql_queries,
         },
-        "kqml_exchanges": kqml_exchanges,
+        "kqml_exchanges": exchange.messages,
         "phase1_ms": phase1_ms, "phase2_ms": phase2_ms, "phase3_ms": phase3_ms, "total_ms": total_ms,
-        "tokens_agent1": tokens_agent1, "tokens_agent2": tokens_agent2,
-        "tokens_total": tokens_agent1 + tokens_agent2,
-        "total_records": len(cities), "total_data_points": len(cities),
-        "present_data_points": len(cities), "missing_data_points": 0,
-        "complete_records": len(cities), "partial_records": 0, "empty_records": 0,
+        "tokens_local": tokens_local, "tokens_peer": exchange.tokens_peer,
+        "tokens_total": tokens_local + exchange.tokens_peer,
+        "total_records": len(matches), "total_data_points": len(matches),
+        "present_data_points": len(matches), "missing_data_points": 0,
+        "complete_records": len(matches), "partial_records": 0, "empty_records": 0,
         "status": status,
     })
 
@@ -1109,28 +990,22 @@ def _handle_relationship_buffer(params, raw_query: str, request_id: str,
         "request_id": request_id,
         "status":     status,
         "query": {
-            "raw":            raw_query,
-            "type":           "SPATIAL_RELATIONSHIP_BUFFER",
-            "reference_city": ref_name,
-            "reference_source": ref_source,
-            "distance_km":    distance_km,
+            "raw":              raw_query,
+            "type":             "SPATIAL_RELATIONSHIP_BUFFER",
+            "reference":        ref.entity_name if ref else params.spatial[0],
+            "reference_source": ref.source if ref else "not_found",
+            "distance_km":      distance_km,
+            "direction":        outcome["direction"],
+            "target_entity":    target,
         },
-        "cities": cities,
-        "summary": {
-            "total": len(cities),
-            "from_agent_1": len(local_matches),
-            "from_agent_2": len(remote_matches),
-        },
+        "matches": matches,
+        **({"message": error} if error else {}),
+        "summary": {"total": len(matches), "from_local": len(local), "from_peer": len(remote)},
         "performance": {
-            "phase1_ms": round(phase1_ms, 1),
-            "phase2_ms": round(phase2_ms, 1),
-            "phase3_ms": round(phase3_ms, 1),
-            "total_ms":  round(total_ms, 1),
-            "tokens": {
-                "agent_1": tokens_agent1,
-                "agent_2": tokens_agent2,
-                "total":   tokens_agent1 + tokens_agent2,
-            },
+            "phase1_ms": round(phase1_ms, 1), "phase2_ms": round(phase2_ms, 1),
+            "phase3_ms": round(phase3_ms, 1), "total_ms": round(total_ms, 1),
+            "tokens": {"local": tokens_local, "peer": exchange.tokens_peer,
+                       "total": tokens_local + exchange.tokens_peer},
         },
     }
 
@@ -1138,4 +1013,4 @@ def _handle_relationship_buffer(params, raw_query: str, request_id: str,
 @router.get("/health")
 def health():
     log.info("Health check OK")
-    return {"status": "ok", "agent": "Agent-1"}
+    return {"status": "ok", "agent": AGENT_NAME, "peers": [PRIMARY_PEER]}

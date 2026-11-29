@@ -1,16 +1,27 @@
 """
-Writes structured evaluation metrics to evaluation_metrics.log (project root).
-Uses its own FileHandler so nothing leaks into the uvicorn console.
+Writes structured evaluation metrics to logs/evaluation_metrics.log — one
+file per day, deleted after a few days (config/settings.yaml `logs`,
+agent1/evaluation/log_files.py). Uses its own handler so nothing leaks into
+the uvicorn console.
 
 Every request — whatever category it lands in (DIRECT_LOOKUP, a spatial
 relationship, GEOMETRY_LOOKUP, SPATIAL_OPERATION, SPATIAL_RELATIONSHIP_BUFFER,
 or UNRELATED) — logs the same five sections, so any request can be replayed
 step by step from this file alone:
-  1. CLASSIFICATION : which category stage 1 (GPT-4) chose, and its token cost
-  2. EXTRACTION      : the raw fields stage 2 (gpt-4o-mini) pulled out
+  1. CLASSIFICATION : which category stage 1 chose, which model ran it, and
+                       its token cost
+  2. EXTRACTION      : the raw fields stage 2 pulled out, which model ran it
   3. LOCAL RESOLUTION: what this agent found in its own database, unassisted
   4. KQML EXCHANGE    : every ask/tell round-trip with the peer, verbatim
   5. RESULT / TIMING / TOKENS : the final outcome and cost
+
+The model name shown for each stage is whatever QueryClassifier.model /
+QueryExtractor.model actually was for that request (see
+metrics["classify_model"]/["extract_model"], set from QueryParams by
+query_controller.py) — the model id the request chose (agent1/llm), or the
+default (LLM_DEFAULT / config/settings.yaml llm.default). Never hardcode a model
+name here: it drifts the moment the env default or a request's override
+changes, silently mislabeling every report after that.
 """
 from __future__ import annotations
 
@@ -19,13 +30,15 @@ import logging
 from pathlib import Path
 from typing import Any, Dict
 
-_LOG_PATH = Path(__file__).parent.parent.parent / "evaluation_metrics.log"
+from ..auth.session import current_user
+from ..messaging.agent_registry import AGENT_NAME, PRIMARY_PEER
+from .log_files import daily_file_handler
 
 _metrics_log = logging.getLogger("agent1.evaluation.metrics")
 _metrics_log.propagate = False  # no console output
 
 if not _metrics_log.handlers:
-    _fh = logging.FileHandler(_LOG_PATH, encoding="utf-8")
+    _fh = daily_file_handler("evaluation_metrics.log")
     _fh.setFormatter(logging.Formatter("%(message)s"))
     _metrics_log.addHandler(_fh)
     _metrics_log.setLevel(logging.INFO)
@@ -37,7 +50,7 @@ _SEP  = "-" * 60
 def _fmt_classification(m: Dict[str, Any]) -> str:
     return (
         f"{_SEP}\n"
-        f"STEP 1 — CLASSIFICATION (GPT-4, stage 1)\n"
+        f"STEP 1 — CLASSIFICATION ({m.get('classify_model', 'unknown model')}, stage 1)\n"
         f"  Category chosen      : {m.get('query_type', 'n/a')}\n"
         f"  Tokens used          : {m.get('classify_tokens', 0)}\n"
     )
@@ -47,7 +60,8 @@ def _fmt_extraction(m: Dict[str, Any]) -> str:
     extracted = m.get("extracted_data")
     parts = [
         f"{_SEP}\n"
-        f"STEP 2 — EXTRACTION (gpt-4o-mini, template = {m.get('query_type', 'n/a')})\n"
+        f"STEP 2 — EXTRACTION ({m.get('extract_model') or 'not run'}, "
+        f"template = {m.get('query_type', 'n/a')})\n"
         f"  Tokens used          : {m.get('extract_tokens', 0)}\n"
     ]
     if m.get("query_type") == "UNRELATED":
@@ -92,12 +106,25 @@ def _fmt_kqml(m: Dict[str, Any]) -> str:
     return "".join(parts)
 
 
+def _fmt_totals(m: Dict[str, Any]) -> str:
+    """Totals across places, when the question asked for them (result/totals.py)."""
+    if not m.get("totals"):
+        return ""
+    lines = [f"  Total {t['attribute']} {t['year']:<6}: {t['total'] if t['total'] is not None else 'none'}"
+             + (f"   (missing: {', '.join(t['missing'])})" if t["missing"] else "")
+             for t in m["totals"]]
+    if m.get("full_total_years") is not None:
+        lines.append(f"  Full total available  : {m['full_total_years'] or 'no nearby year'}")
+    return "\n".join(lines) + "\n"
+
+
 def log_evaluation_metrics(metrics: Dict[str, Any]) -> None:
     """Write one evaluation block to evaluation_metrics.log."""
     m = metrics
     block = (
         f"\n{_LINE}\n"
         f"REQUEST ID : {m.get('request_id', 'n/a')}\n"
+        f"USER       : {m.get('user') or current_user() or 'n/a'}\n"
         f"TIMESTAMP  : {m.get('timestamp', 'n/a')}\n"
         f"{_SEP}\n"
         f"Query      : {m.get('query', '')}\n"
@@ -108,6 +135,7 @@ def log_evaluation_metrics(metrics: Dict[str, Any]) -> None:
         f"{_SEP}\n"
         f"STEP 5 — RESULT\n"
         f"  Status                : {m.get('status', 'n/a')}\n"
+        f"{_fmt_totals(m)}"
         f"{_SEP}\n"
         f"TIMING\n"
         f"  Phase 1 (local)       : {m.get('phase1_ms', 0):>6.0f} ms   (parse + spatial + DB)\n"
@@ -116,8 +144,8 @@ def log_evaluation_metrics(metrics: Dict[str, Any]) -> None:
         f"  Total                 : {m.get('total_ms', 0):>6.0f} ms\n"
         f"{_SEP}\n"
         f"TOKENS\n"
-        f"  Agent 1               : {m.get('tokens_agent1', 0):>6}\n"
-        f"  Agent 2               : {m.get('tokens_agent2', 0):>6}\n"
+        f"  {AGENT_NAME + ' (this agent)':<22}: {m.get('tokens_local', 0):>6}\n"
+        f"  {PRIMARY_PEER + ' (peer)':<22}: {m.get('tokens_peer', 0):>6}\n"
         f"  Total                 : {m.get('tokens_total', 0):>6}\n"
         f"{_SEP}\n"
         f"DATA QUALITY\n"

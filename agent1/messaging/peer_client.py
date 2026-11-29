@@ -20,35 +20,55 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List
 
+import os
+import time
+
 import httpx
 
-from kqml_messaging import (EntityType, FoundGeometrySlot, MessageFactory,
+from .. import llm
+
+from kqml_messaging import (FoundGeometrySlot, MessageFactory,
                             MissingGeometrySlot, MissingSlot)
 from kqml_messaging.serializers import JSONSerializer
 
-from .agent_registry import AGENT_REGISTRY
-from ..retrieval.local_store import GapSlot
+from .agent_registry import AGENT_NAME, AGENT_REGISTRY, PRIMARY_PEER
+from ..retrieval.gap_detector import GapSlot
+from ..settings import PEER_TIMEOUT_S
 
 log = logging.getLogger("agent1.messaging.peer_client")
 
 # A call is two LLM-free database lookups at the peer, but the round trip still
-# has to tolerate a slow peer without hanging this agent indefinitely.
-TIMEOUT = httpx.Timeout(connect=3.0, read=15.0, write=5.0, pool=3.0)
+# has to tolerate a slow peer without hanging this agent indefinitely
+# (config/settings.yaml runtime.peer_timeout_s).
+TIMEOUT = httpx.Timeout(**PEER_TIMEOUT_S)
 
 
 class PeerClient:
-    """Sends this agent's gaps to the peer and reads the reply."""
+    """Sends this agent's gaps to a peer (by default the first one in
+    PEER_AGENTS) and reads the reply. Names and URLs come from .env."""
 
-    def __init__(self, name: str = "Agent-2", url: str | None = None, sender: str = "Agent-1"):
-        self.name = name
-        self.url = url or AGENT_REGISTRY.get(name, "http://localhost:8001")
-        self.sender = sender
+    def __init__(self, name: str | None = None, url: str | None = None, sender: str | None = None):
+        self.name = name or PRIMARY_PEER
+        self.url = url or AGENT_REGISTRY[self.name]
+        self.sender = sender or AGENT_NAME
 
     def _post(self, payload: dict) -> dict:
+        from ..evaluation import trace
         log.info("       | Posting to %s ...", self.url)
-        response = httpx.post(f"{self.url}/kqml/receive", json=payload, timeout=TIMEOUT)
+        started = time.perf_counter()
+        # The peer's /kqml/receive takes only the shared agent key (agent1/auth).
+        # X-LLM-Model: the peer answers with the model this question uses (agent1/llm).
+        response = httpx.post(f"{self.url}/kqml/receive", json=payload, timeout=TIMEOUT,
+                              headers={"X-Agent-Key": os.environ.get("AGENT_SHARED_KEY", ""),
+                                       "X-LLM-Model": llm.current()})
+        ok = response.is_success
+        body = response.json() if ok else {}
+        trace.record_kqml(self.name, (time.perf_counter() - started) * 1000,
+                          ((body.get("metadata") or {}).get("token_usage") or 0), ok,
+                          sent=payload, received=body if ok else
+                          {"error": f"HTTP {response.status_code}", "body": response.text[:1000]})
         response.raise_for_status()
-        return response.json()
+        return body
 
     def ask_data(self, gaps: List[GapSlot], request_id: str = "") -> Dict[str, Any]:
         """Ask for values. One entry per gap block, because states missing
@@ -64,6 +84,7 @@ class PeerClient:
                     spatial=gap.spatial[0] if len(gap.spatial) == 1 else gap.spatial,
                     temporal=gap.temporal,
                     attributes=gap.attributes,
+                    entity_type=gap.entity_type or None,
                 )
                 for gap in gaps
             ],
@@ -93,7 +114,7 @@ class PeerClient:
         if still_missing:
             log.info("       | Still missing : %s", sorted(set(still_missing)))
 
-        return {"found": found, "missing": still_missing, "tokens_agent2": tokens,
+        return {"found": found, "missing": still_missing, "tokens_peer": tokens,
                 "ask_message": ask_payload, "tell_message": tell_payload}
 
     def ask_geometry(self, slots: List[MissingGeometrySlot]) -> Dict[str, Any]:
@@ -112,23 +133,24 @@ class PeerClient:
         missing: List[MissingGeometrySlot] = list(tell.content.missing_geometries or [])
         for geometry in found:
             log.info("       | Geometry received : %s (%s) srid=%s  %.60s...",
-                     geometry.spatial_entity, geometry.entity_type.value,
+                     geometry.spatial_entity, geometry.entity_type,
                      geometry.srid, geometry.geometry)
         if missing:
             log.info("       | Still missing geometries: %s",
-                     [(m.spatial_entity, m.entity_type.value) for m in missing])
+                     [(m.spatial_entity, m.entity_type) for m in missing])
 
         return {"found": found, "missing": missing,
                 "ask_message": ask_payload, "tell_message": tell_payload}
 
-    def ask_within_zone(self, wkt: str, srid: int, exclude: List[str]) -> Dict[str, Any]:
-        """Send a constructed zone for the peer to test its own catalogue against.
+    def ask_within_zone(self, wkt: str, srid: int, exclude: List[str], target_entity: str) -> Dict[str, Any]:
+        """Send a constructed zone for the peer to test its own catalogue of
+        `target_entity` (a zone-searchable type from entities.yaml) against.
 
         The zone carries no entity name, because a shape built here has no row
-        in either store. The exclusion list stops a city both agents hold from
+        in either store. The exclusion list stops a place both agents hold from
         coming back twice."""
         spatial_query = MessageFactory.spatial_query(
-            topic="Within", geometry=wkt, target_entity=EntityType.CITY,
+            topic="Within", geometry=wkt, target_entity=target_entity,
             srid=srid, exclude=exclude,
         )
         message = MessageFactory.ask_spatial_query(

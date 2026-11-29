@@ -1,6 +1,14 @@
-# Multi-Agent Geospatial Missing Data System
+# Multi-Agent Geospatial Missing Data System — Agent 1
 
-A KQML-based multi-agent system for handling missing data in German federal-state (Bundesländer) geospatial statistics. Two autonomous agents each hold a partition of the dataset and collaborate via the KQML protocol to fulfil queries that span their combined knowledge.
+A KQML-based multi-agent system for handling missing data in a geospatial statistics
+dataset. Two autonomous agents (this repo, and its sibling **Agent-002**) each hold their
+own partition of the data and collaborate over KQML to answer a query neither one can
+fully answer alone.
+
+Everything in this system — which entities exist, what data is tracked about them, and
+what SQL gets run — is driven by config files and an LLM, not hand-written Python. See
+**`EXTENDING.md`** for how to add or remove an entity type (a river, a hospital, whatever)
+or edit the prompts. This file is the "how does it work" overview.
 
 ---
 
@@ -8,414 +16,376 @@ A KQML-based multi-agent system for handling missing data in German federal-stat
 
 When a user submits a natural-language query such as:
 
-> *"Give me population data from Hessen from 2022 to 2025"*
+> *"Give me population data for Hessen from 2022 to 2025"*
 
 the system:
 
-1. **Parses** the query with GPT-4o mini into structured parameters
-2. **Resolves** spatial relationships (adjacency, direction, distance) using PostGIS
-3. **Looks up** local data and classifies every missing cell as one of three gap types
-4. **Asks** the peer agent via KQML if it can fill those gaps
-5. **Merges** the combined result and returns it to the user
+1. **Classifies** the query into one of eight categories with an LLM call
+2. **Extracts** the structured fields (which entity, which years, which attributes) with a
+   second, category-specific LLM call
+3. **Resolves** spatial relationships (adjacency, direction, distance) using PostGIS, if
+   the category needs it
+4. **Looks up** local data — via SQL the LLM writes and a validator checks, not
+   hand-written SQL — and classifies every missing cell as one of three gap types
+5. **Asks** the peer agent over KQML to fill those gaps
+6. **Merges** the combined result and returns it
 
 ---
 
-## End-to-end Request Flow
+## End-to-end request flow
 
 ```
-POST /query  {"query": "Give me population of Hessen 2022-2025"}
+POST /query  {"query": "Give me population data for Hessen from 2022 to 2025"}
        │
        ▼
-controller/query_controller.py  ← orchestrates all steps, logs every step
+controller/query_controller.py  ← orchestrates every step, logs each one
        │
-       │  STEP 1 ── pipeline/query_parser.py
-       │              UserQuery.query (raw English string)
+       │  STEP 1 ── pipeline/pipeline_main.py's run()
+       │              CleanQuery         rewrites names to their DB spelling
        │                │
-       │                ▼  GPT-4o mini
-       │              QueryParams
-       │                .query_type = "DIRECT_LOOKUP"
-       │                .spatial    = ["Hessen"]
-       │                .temporal   = [2022, 2023, 2024, 2025]
-       │                .attributes = ["population"]
-       │                .spatial_relationship = None
+       │                ▼  gpt-4o-mini (config/prompts/classify.yaml)
+       │              QueryClassifier    → query_type = "DIRECT_LOOKUP"
+       │                │
+       │                ▼  gpt-4o-mini (config/prompts/direct_lookup.yaml)
+       │              QueryExtractor     → {spatial: ["Hessen"], temporal: [2022..2025],
+       │                                     attributes: ["population"], entity_type: "state"}
+       │                │
+       │                ▼
+       │              QueryParams        the one object every later step reads
        │
-       │  STEP 2 ── pipeline/spatial_validator.py
-       │              DIRECT_LOOKUP → skipped entirely
-       │              (for spatial queries: runs PostGIS ST_Touches /
-       │               ST_Azimuth / ST_DWithin to resolve state names)
+       │  STEP 2 ── (relationship questions only) retrieval/spatial_compute.py
+       │              resolve_relationship(): get the shapes it needs (step 3-5 below,
+       │              for shapes), then one LLM-written SQL decides WHICH states touch /
+       │              lie north of / lie within N km of the reference. Those states
+       │              then go through steps 3-5 as a normal data question.
        │
-       │  STEP 3 ── retrieval/gap_detector.py
-       │              STEP A — Partition check SQL
-       │                SELECT DISTINCT s.state_name
-       │                FROM state_demographics sd
-       │                JOIN states s ON s.state_id = sd.state_id
-       │                WHERE s.state_name = ANY(ARRAY['Hessen'])
-       │
-       │                → local_states       = ["Hessen"]   (found in DB)
-       │                → spatial_gap_states = []           (nothing missing)
-       │
-       │              STEP B — Main data lookup SQL
-       │                SELECT s.state_name, sd.stat_year, sd.population
-       │                FROM state_demographics sd
-       │                JOIN states s ON s.state_id = sd.state_id
-       │                WHERE s.state_name = ANY(ARRAY['Hessen'])
-       │                  AND sd.stat_year  = ANY(ARRAY[2022,2023,2024,2025])
-       │                ORDER BY s.state_name, sd.stat_year
-       │
-       │                Classifies each (state, year) combination:
-       │                  (Hessen, 2022) row found, value present → FOUND
-       │                  (Hessen, 2023) row found, value present → FOUND
-       │                  (Hessen, 2024) no row at all            → TEMPORAL GAP
-       │                  (Hessen, 2025) no row at all            → TEMPORAL GAP
-       │
-       │              returns LocalResult
-       │                .found = [DataRecord(state="Hessen", year=2022,
-       │                                     values={"population":6391664}),
-       │                          DataRecord(state="Hessen", year=2023, ...)]
-       │                .gaps  = [GapSlot(spatial=["Hessen"],
-       │                                  temporal=[2024,2025],
-       │                                  attributes=["population"])]
-       │
-       │  STEP 4 ── messaging/kqml_client.py
-       │              GapSlot → MissingSlot (kqml-messaging package)
-       │              MissingSlot → AskMessage (reply_with="req-001")
-       │              AskMessage → JSON → POST http://localhost:8001/kqml/receive
-       │
-       │              Agent-2 responds with TellMessage (in_reply_to="req-001")
-       │                .found_slots   = [FoundSlot with Hessen 2024, 2025 data]
-       │                .missing_slots = []
-       │
-       │              returns {"found": [{"spatial":"Hessen","year":2024,...},
-       │                                  {"spatial":"Hessen","year":2025,...}],
-       │                        "missing": []}
-       │
-       │  STEP 5 ── result/merger.py
-       │              Agent-1 DataRecord  → {"state","year","source":"Agent-1",...}
-       │              Agent-2 flat dict   → {"state","year","source":"Agent-2",...}
-       │                                    (renames "spatial" → "state")
-       │              sorted by (state, year)
+       │  STEP 3-5 ── retrieval/gap_detector.py's answer_query()
+       │              │
+       │              ├─ fetch_values()
+       │              │    retrieval/sql_writer.py's SqlWriter: the LLM writes one SELECT
+       │              │    from the question + parameters (config/prompts/sql/direct_lookup.yaml);
+       │              │    Python binds :names/:years; validate_sql() checks it; it runs
+       │              │    against this agent's own DB (one self-correcting retry on error).
+       │              │
+       │              ├─ detect_gaps()
+       │              │    requested (entity × year × attribute) − what came back, each
+       │              │    missing slot classified spatial / temporal / thematic →
+       │              │    gap signature (S, T, A); grouped into as few GapSlots as possible
+       │              │
+       │              ├─ if gaps: messaging/peer_client.py's ask_data(gaps)
+       │              │    GapSlot → kqml_messaging.MissingSlot (carries entity_type) →
+       │              │    AskMessage → POST http://<peer>/kqml/receive
+       │              │    Peer replies with a TellMessage; retried up to 3× on failure
+       │              │
+       │              └─ result/merger.py's merge_results()
+       │                   this agent's DataRecords + the peer's flat dicts, merged and
+       │                   sorted by (entity, year), each row tagged with its source
        │
        ▼
 QueryResponse
-  .status        = "complete"
-  .query_params  = {type, spatial, temporal, attributes}
-  .data          = [
-      {"state":"Hessen","year":2022,"population":6391664,"source":"Agent-1"},
-      {"state":"Hessen","year":2023,"population":6445000,"source":"Agent-1"},
-      {"state":"Hessen","year":2024,"population":6510000,"source":"Agent-2"},
-      {"state":"Hessen","year":2025,"population":6580000,"source":"Agent-2"}
-    ]
-  .still_missing = []
-  .kqml_turns    = 1
-  .total_records = 4
+  .status  = "complete" | "partial-complete" | "not-found"
+  .query   = {type, spatial, temporal, attributes, entity_type}
+  .data    = {complete: [...], partial: [...], missing: [...]}
+  .provenance = {kqml_turns, records_local, records_peer, records_from_both, ...}
 ```
+
+`GEOMETRY_LOOKUP` and `SPATIAL_OPERATION` (shape combination — union, intersection,
+difference, symmetric difference) and `SPATIAL_RELATIONSHIP_BUFFER` (an open-ended "which
+cities are within N km of X" query, where the targets can't be named in advance) each
+follow their own handler in `query_controller.py`. They run the same steps on shapes
+instead of values — `gap_detector.get_shapes()` writes the shape fetch with SqlWriter, finds
+the missing shapes (no row = unknown-feature, NULL shape = geometry-null), asks the peer
+for them in one `:missing-geometries` ask, and `retrieval/spatial_compute.py` then lets
+SqlWriter write the one statement that computes the answer (ST_Union, ST_Touches, the
+buffer zone, ...). For the open-ended buffer question the zone itself is sent to the peer
+to test its own cities (query delegation).
 
 ---
 
-## Agent Architecture
-
-```
-Agent 1  (port 8000)                        Agent 2  (port 8001)
-────────────────────────────────────        ────────────────────
-controller/                                  Same architecture
-  query_controller.py  POST /query           Holds different state partition
-  kqml_controller.py   POST /kqml/receive    Responds to KQML ask
-                                             Can also ask Agent-1 back
-pipeline/
-  query_parser.py      GPT-4o mini
-  spatial_validator.py PostGIS
-
-retrieval/
-  gap_detector.py      SQL + gap classification
-
-messaging/
-  agent_registry.py    N-agent URL registry
-  kqml_client.py       KQML ask/tell over HTTP
-                       ──── KQML ask ────►
-                       ◄─── KQML tell ───
-
-result/
-  merger.py            Combine + sort records
-
-utils/
-  show_sql.py          Dev tool: print SQL for any query
-
-database.py            SQLAlchemy engine + SessionLocal
-```
-
----
-
-## Classes and Functions
-
-### `pipeline/query_parser.py`
-
-| Name | Type | Purpose |
-|---|---|---|
-| `SpatialRelationship` | dataclass | Holds relationship type, reference states, distance. e.g. `type="north_of"`, `refs=["Bayern"]` |
-| `QueryParams` | dataclass | Central data object. Carries query_type, spatial list, temporal list, attributes, and optional SpatialRelationship. Passed through every layer. |
-| `parse_query(query)` | function | Sends raw English to GPT-4o mini, parses JSON response into QueryParams |
-
-### `pipeline/spatial_validator.py`
-
-| Name | Type | Purpose |
-|---|---|---|
-| `validate_spatial(params)` | function | Entry point. Skips for DIRECT_LOOKUP. Routes to the correct PostGIS function. |
-| `_adjacency(rel, db)` | function | Uses `ST_Touches` to find states that share a border with ALL reference states |
-| `_direction(rel, db)` | function | Uses `ST_Azimuth` + angle ranges to find states in a compass direction |
-| `_distance(rel, db)` | function | Uses `ST_DWithin` to find states within X km of a city |
-
-### `retrieval/gap_detector.py`
-
-| Name | Type | Purpose |
-|---|---|---|
-| `DataRecord` | dataclass | One found row: state name, year, dict of attribute values, source agent |
-| `GapSlot` | dataclass | One gap: list of states, list of years, list of attributes that are missing |
-| `LocalResult` | dataclass | Container for the lookup result: `found` list of DataRecord + `gaps` list of GapSlot |
-| `_print_sql(label, sql, params)` | function | Prints SQL with `=` borders to terminal for copy-paste debugging |
-| `execute_local_lookup(params)` | function | Two-phase SQL: STEP A partition check, STEP B data lookup. Classifies each (state, year) as found / attribute gap / temporal gap / spatial gap. Returns LocalResult. |
-| `execute_local_lookup_from_slots(slot)` | function | Used when Agent-2 asks Agent-1. Runs simple lookup and returns `{found, missing}` dict. |
-
-### `messaging/agent_registry.py`
-
-| Name | Type | Purpose |
-|---|---|---|
-| `AGENT_REGISTRY` | dict | Maps agent names to URLs. Reads AGENT2_URL, AGENT3_URL, AGENT4_URL from `.env`. Add new agents without code changes. |
-
-### `messaging/kqml_client.py`
-
-| Name | Type | Purpose |
-|---|---|---|
-| `send_kqml_ask(gaps)` | function | Converts GapSlot list → MissingSlot list → AskMessage → JSON → POST to Agent-2. Parses TellMessage response back into `{found, missing}` dict. |
-
-### `result/merger.py`
-
-| Name | Type | Purpose |
-|---|---|---|
-| `merge_results(local, agent2_data)` | function | Flattens DataRecord objects and Agent-2 dicts into one unified list. Normalises field names. Sorts by (state, year). |
-
-### `controller/query_controller.py`
-
-| Name | Type | Purpose |
-|---|---|---|
-| `UserQuery` | Pydantic model | Request body. Contains `query: str`. FastAPI validates incoming JSON against this. |
-| `QueryResponse` | Pydantic model | Response body. Contains status, query_params, data, still_missing, kqml_turns, total_records. |
-| `handle_query(body)` | endpoint | `POST /query`. Orchestrates all 5 steps with full logging and timing. |
-| `health()` | endpoint | `GET /health`. Liveness probe. |
-
-### `controller/kqml_controller.py`
-
-| Name | Type | Purpose |
-|---|---|---|
-| `KQMLMessage` | Pydantic model | Validates incoming KQML JSON body from peer agents. |
-| `receive_kqml(msg)` | endpoint | `POST /kqml/receive`. Handles Agent-2's ask. Calls `execute_local_lookup_from_slots` for each slot. Returns KQML tell response. |
-
-### `database.py`
-
-| Name | Type | Purpose |
-|---|---|---|
-| `engine` | SQLAlchemy engine | Live PostgreSQL connection with `pool_pre_ping` |
-| `SessionLocal` | session factory | Call `SessionLocal()` to get a database session |
-| `get_db()` | generator | FastAPI dependency injection helper |
-
----
-
-## Missing Data Types
-
-| Type | Meaning | What happens |
-|---|---|---|
-| **Spatial gap** | State has zero rows in Agent-1's DB | Entire state → GapSlot → sent to Agent-2 |
-| **Temporal gap** | State exists but no row for that year | Missing years → GapSlot → sent to Agent-2 |
-| **Attribute gap** | Row exists but column value is NULL | Affected years → GapSlot → sent to Agent-2 |
-
----
-
-## KQML Message Exchange
-
-```
-Agent-1                                           Agent-2
-   │                                                 │
-   │  POST /kqml/receive                             │
-   │ ─────────────────────────────────────────────► │
-   │  {                                              │
-   │    "performative": "ask",                       │
-   │    "sender": "Agent-1",                         │
-   │    "receiver": "Agent-2",                       │
-   │    "reply_with": "req-001",                     │
-   │    "content": {                                 │
-   │      "missing_slots": [{                        │
-   │        "spatial": "Hessen",                     │
-   │        "temporal": [2024, 2025],                │
-   │        "attributes": ["population"]             │
-   │      }]                                         │
-   │    }                                            │
-   │  }                                              │
-   │                                                 │
-   │  HTTP 200 response                              │
-   │ ◄───────────────────────────────────────────── │
-   │  {                                              │
-   │    "performative": "tell",                      │
-   │    "sender": "Agent-2",                         │
-   │    "in_reply_to": "req-001",                    │
-   │    "content": {                                 │
-   │      "found_slots": [{                          │
-   │        "spatial": "Hessen",                     │
-   │        "temporal": [2024, 2025],                │
-   │        "data": [                                │
-   │          {"year":2024,"population":6510000},    │
-   │          {"year":2025,"population":6580000}     │
-   │        ]                                        │
-   │      }],                                        │
-   │      "missing_slots": []                        │
-   │    }                                            │
-   │  }                                              │
-```
-
-The shared package `kqml-messaging` (installed from [github.com/ishancoderr/kqml-geo](https://github.com/ishancoderr/kqml-geo)) provides the message classes used on both sides — `MessageFactory`, `MissingSlot`, `FoundSlot`, `AskMessage`, `TellMessage`, `JSONSerializer`.
-
----
-
-## Repository Structure
+## Repository structure
 
 ```
 Agent-001/
 ├── requirements.txt
-├── README.md
+├── README.md                        ← this file
+├── EXTENDING.md                     ← how to add/remove entities, edit prompts
+│
+├── config/
+│   ├── schema/
+│   │   ├── entities.yaml            ← every entity type: table, columns, geometry kind
+│   │   ├── attributes.yaml          ← every attribute table hanging off an entity
+│   │   └── name_aliases.yaml        ← name spelling variants (Munich/München, ...)
+│   └── prompts/
+│       ├── classify.yaml            ← stage-1: which of the 8 categories is this?
+│       ├── direct_lookup.yaml       ← stage-2 extraction prompt, per category
+│       ├── geometry_lookup.yaml
+│       ├── spatial_operation.yaml
+│       ├── spatial_relationship.yaml         (adjacency/direction/distance, shared)
+│       ├── spatial_relationship_buffer.yaml
+│       └── sql/                     ← SqlWriter prompts: rules.yaml (shared) + one file
+│                                      per category with its steps (fetch, compute, ...)
 │
 └── agent1/
-    ├── main.py                      ← FastAPI app creation + router mounting
+    ├── main.py                      ← FastAPI app + startup kqml-messaging version check
     ├── database.py                  ← SQLAlchemy engine + SessionLocal
-    ├── .env                         ← DB credentials, AGENT2_URL, OPENAI_API_KEY
+    ├── .env                         ← DB credentials, AGENT_NAME, PEER_AGENTS, OPENAI_API_KEY, models
     │
-    ├── controller/                  ← HTTP endpoint handlers
+    ├── controller/
     │   ├── query_controller.py      ← POST /query   GET /health
-    │   └── kqml_controller.py       ← POST /kqml/receive
+    │   └── kqml_controller.py       ← POST /kqml/receive (answering a peer's ask)
     │
-    ├── pipeline/                    ← NL query understanding
-    │   ├── query_parser.py          ← GPT-4o mini → QueryParams
-    │   └── spatial_validator.py     ← PostGIS adjacency / direction / distance
+    ├── pipeline/                    ← natural language → QueryParams
+    │   ├── pipeline_main.py         ← run(): the one function query_controller.py calls
+    │   ├── clean_query.py           ← rewrites raw query text to canonical DB spellings
+    │   ├── query_classifier.py      ← stage 1: LLM call using classify.yaml
+    │   ├── query_extractor.py       ← stage 2: LLM call using the per-category template
+    │   ├── query_parser.py          ← turns raw extraction JSON into a validated QueryParams
+    │   ├── query_params.py          ← QueryParams/SpatialRelationship + config-derived constants
+    │   ├── prompt_loader.py         ← assembles config/prompts/*.yaml into the text sent to the LLM
+    │   └── gazetteer.py             ← name normalization, built from name_aliases.yaml
     │
-    ├── retrieval/                   ← Local DB lookup + gap detection
-    │   └── gap_detector.py          ← STEP A partition check → STEP B data lookup
+    ├── retrieval/                   ← local DB lookup, LLM-generated SQL, gap detection
+    │   ├── sql_writer.py            ← SqlWriter: question + parameters + category → one validated
+    │   │                              SELECT; validate_sql(); run()
+    │   ├── gap_detector.py          ← own data → gaps → ask Agent-2 → merge, for values and shapes;
+    │   │                              also answers Agent-2's asks
+    │   └── spatial_compute.py       ← operations, relationships, buffer/delegation on complete shapes
     │
     ├── messaging/                   ← KQML agent-to-agent communication
-    │   ├── agent_registry.py        ← N-agent URL registry from .env
-    │   └── kqml_client.py           ← Build ask, POST to Agent-2, parse tell
+    │   ├── agent_registry.py        ← N-agent URL registry, read from .env
+    │   └── peer_client.py           ← builds and sends every KQML message this agent asks with
     │
-    ├── result/                      ← Merge and finalize response
-    │   └── merger.py
+    ├── result/
+    │   └── merger.py                ← combine this agent's + the peer's records, sorted
     │
-    └── utils/                       ← Developer tools
-        └── show_sql.py              ← Print SQL for any NL query without running it
+    └── evaluation/
+        └── metrics_logger.py        ← writes logs/evaluation_metrics.log (full ask/tell trace per request)
 ```
+
+The shared package **`kqml-messaging`** (a separate repo,
+[github.com/ishancoderr/kqml-geo](https://github.com/ishancoderr/kqml-geo), installed
+editable) defines the actual KQML message types — `MessageFactory`, `MissingSlot`,
+`FoundSlot`, `MissingGeometrySlot`, `FoundGeometrySlot`, `AskMessage`, `TellMessage`,
+`JSONSerializer` — used identically by both agents. `main.py` checks the installed version
+against a minimum at startup and refuses to start against a stale copy.
+
+---
+
+## Config-driven design, in one paragraph
+
+`config/schema/entities.yaml` is the single source of truth for what kinds of named,
+located things this system knows about (state, city, ...) — table name, key/id/geometry
+columns, whether the set is small and fixed ("enumerable") or open-ended.
+`config/schema/attributes.yaml` is the single source of truth for what's measured about
+each one (population, marriages, ...), including the aliases a user might type for each
+column. Both are read by `agent1/pipeline/query_params.py` (to build the valid
+entity-type/attribute sets), `agent1/pipeline/gazetteer.py` (to recognize names in a
+query), `agent1/retrieval/sql_writer.py` (to build the SQL allowlist and the schema
+description the LLM is shown), and `agent1/pipeline/prompt_loader.py` (to generate the
+prompt text). Adding a new entity or attribute table is a YAML edit plus a database
+migration — see `EXTENDING.md`.
+
+---
+
+## How SQL actually gets written
+
+Every SQL statement that runs against this agent's own database — values, shapes, an
+operation, a relationship test, a buffer zone — is written by one class,
+`agent1/retrieval/sql_writer.py`'s `SqlWriter`. Because the category is already known and
+the parameters are already extracted, it needs no method per query shape: the model is
+shown the shared rules (`config/prompts/sql/rules.yaml`), the schema declared in
+`entities.yaml`/`attributes.yaml`, and the task, placeholders, output columns and worked
+examples for this category and step (`config/prompts/sql/<category>.yaml`). The model
+writes only the SQL text; every value is bound by Python under the placeholder names the
+prompt lists. Before anything runs, `validate_sql()` parses the statement with a real SQL
+parser (`sqlglot`, not regex) and rejects it unless it's a single, read-only `SELECT` on
+allowlisted tables/columns with no forbidden functions. If a statement fails a check or the
+database rejects it, the error goes back to the model once so it can correct itself.
+
+---
+
+## Missing-data types
+
+| Type | Meaning | What happens |
+|---|---|---|
+| **Spatial gap** | Entity has zero rows in this agent's DB at all | Whole entity → sent to the peer |
+| **Temporal gap** | Entity exists but has no row for that year | Missing years → sent to the peer |
+| **Attribute gap** | Row exists but the column value is `NULL` | Affected years → sent to the peer |
+
+---
+
+## KQML message exchange
+
+```
+Agent-1                                           Agent-2
+   │  POST /kqml/receive                             │
+   │ ─────────────────────────────────────────────► │
+   │  {"performative": "ask", "sender": "Agent-1",   │
+   │   "receiver": "Agent-2", "reply_with": "req-1", │
+   │   "content": {"missing_slots": [{               │
+   │     "spatial": "Hessen", "temporal": [2024,2025],│
+   │     "attributes": ["population"],               │
+   │     "entity_type": "state"                      │
+   │   }]}}                                           │
+   │                                                 │
+   │  HTTP 200                                        │
+   │ ◄───────────────────────────────────────────── │
+   │  {"performative": "tell", "in_reply_to": "req-1",│
+   │   "content": {"found_slots": [{                 │
+   │     "spatial": "Hessen", "temporal": [2024,2025],│
+   │     "attributes": ["population"], "entity_type": "state",
+   │     "data": [{"year":2024,"population":6510000},│
+   │               {"year":2025,"population":6580000}]│
+   │   }], "missing_slots": []}}                      │
+```
+
+`entity_type` on the slot is what lets the peer know *which table to look in* — without
+it, a request for a non-state entity would silently be checked against the state
+partition and come back as a false "missing" even when the peer genuinely holds it. Every
+entity type is a plain string here, not a fixed enum — the wire format itself never needs
+to change when a new entity type is added on either side.
 
 ---
 
 ## Prerequisites
 
 - Python 3.10+
-- PostgreSQL 14+ with **PostGIS** extension
-- OpenAI API key (GPT-4o mini)
+- PostgreSQL 14+ with the **PostGIS** extension
+- An OpenAI API key
 
 ---
 
 ## Setup
 
-### 1. Create the database
+### 1. Create the database and load the schema/data
 
 ```sql
-CREATE DATABASE agent_1_db;
-\c agent_1_db
+CREATE DATABASE geostats_agent1;
+\c geostats_agent1
 CREATE EXTENSION postgis;
 ```
 
-### 2. Load schema and data
+Then run whatever `entities.yaml`/`attributes.yaml` describe against it (see
+`EXTENDING.md` §1 for the table-creation pattern used for every entity in this system).
 
-```bash
-psql -h localhost -p 5433 -U postgres -d agent_1_db -f db/agent1_postgis_db.sql
-```
-
-### 3. Configure environment
-
-Edit `agent1/.env`:
+### 2. Configure environment (`agent1/.env`)
 
 ```env
 DB_HOST=localhost
 DB_PORT=5433
 DB_USER=postgres
 DB_PASS=your_password
-DB_NAME=agent_1_db
+DB_NAME=geostats_agent1
 
-AGENT2_URL=http://localhost:8001
+# who this agent is, and the peers it may ask (name=url, comma-separated)
+AGENT_NAME=Agent-1
+PEER_AGENTS=Agent-2=http://localhost:8001
 
 OPENAI_API_KEY=sk-proj-...
+
+# the language model when a request doesn't choose one (an id from config/settings.yaml llm.models)
+LLM_DEFAULT=gpt-4o-mini
+# Claude models
+# ANTHROPIC_API_KEY=sk-ant-...      (CLAUDE_API_KEY works too)
+# Qwen3-8B with / without the QLoRA adapter, on the openweight-llm service
+# QWEN_HOST=http://<ec2-public-ip>
+# QWEN_API_KEY=<API_KEY from the openweight-llm server's .env>
 ```
 
-To add Agent-3 or Agent-4 later just add:
-```env
-AGENT3_URL=http://localhost:8002
-AGENT4_URL=http://localhost:8003
-```
-No code changes needed.
+**Choosing the language model.** All three LLM calls — classify, extract and SQL — run on one
+model, chosen per question. The models are listed in `config/settings.yaml` (`llm.models`):
 
-### 4. Install dependencies
+| id | model | provider | needs in `.env` |
+|---|---|---|---|
+| `gpt-4o-mini` | GPT-4o mini | OpenAI | `OPENAI_API_KEY` |
+| `gpt-4` | GPT-4 (the original; no JSON mode, 8k context) | OpenAI | `OPENAI_API_KEY` |
+| `gpt-4o` | GPT-4o | OpenAI | `OPENAI_API_KEY` |
+| `claude-haiku` | Claude Haiku 5.5 | Anthropic | `ANTHROPIC_API_KEY` |
+| `claude-opus` | Claude Opus 5.5 | Anthropic | `ANTHROPIC_API_KEY` |
+| `qwen3-8b` | Qwen3-8B, not fine-tuned | openweight-llm | `QWEN_HOST`, `QWEN_API_KEY` |
+| `qwen3-8b-lora` | Qwen3-8B + QLoRA adapter | openweight-llm | `QWEN_HOST`, `QWEN_API_KEY` |
+
+A model is offered only when its credentials are set. `GET /llms` lists them (the GeoQuery
+workbench shows them in a dropdown), a `/query` request picks one with `"llm"`, and every
+response says which model answered. A KQML request from the peer is answered with the default.
+
+To add a third or fourth agent later, add it to `PEER_AGENTS`
+(`Agent-2=http://localhost:8001,Agent-3=http://localhost:8002`) — no code change needed.
+
+### 3. Install dependencies and run
 
 ```bash
 pip install -r requirements.txt
-```
-
-### 5. Run Agent 1
-
-```bash
-cd d:\Agent-001
 uvicorn agent1.main:app --port 8000 --reload
 ```
 
+### 4. Login
+
+`/query` and `/llms` answer only a logged-in user; `/health` stays open, and `/kqml/receive`
+takes the agents' shared key instead. Add the secrets to **both** agents' `.env`, with the
+**same** values in each:
+
+```env
+AUTH_SECRET=<long random value>        # signs the session cookie, so a login works on both agents
+AGENT_SHARED_KEY=<long random value>   # sent by each agent to the other as X-Agent-Key
+COOKIE_SECURE=false                    # only on a computer without HTTPS; leave out on EC2
+```
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(48))"      # a random value
+python -m agent1.auth add-user ishan --name "Ishan Weerakoon"      # asks for the password
+python -m agent1.auth list-users
+python -m agent1.auth remove-user ishan
+```
+
+Accounts are kept in `config/users.yaml` as bcrypt hashes (git-ignored; see
+`config/users.example.yaml`). Settings are under `auth` in `config/settings.yaml`: session length
+(8 h), cookie name, and the lockout (5 wrong passwords, 10 minutes).
+
+| Endpoint | Needs |
+|---|---|
+| `POST /auth/login` `{username, password}` | nothing; sets the session cookie (HttpOnly, SameSite=Strict, Secure unless `COOKIE_SECURE=false`) |
+| `POST /auth/logout` | nothing; clears the cookie |
+| `GET /auth/me` | session |
+| `POST /query`, `GET /llms` | session, else 401 |
+| `POST /kqml/receive` | `X-Agent-Key`, else 401 |
+| `GET /health` | nothing |
+
 ---
 
-## API Endpoints
+## API endpoints
 
 ### `POST /query`
 
 ```bash
 curl -X POST http://localhost:8000/query \
   -H "Content-Type: application/json" \
-  -d '{"query": "Give me population data from Hessen from 2022 to 2025"}'
+  -d '{"query": "Give me population data for Hessen from 2022 to 2025", "llm": "qwen3-8b-lora"}'
 ```
 
-**Response:**
-
-```json
-{
-  "status": "complete",
-  "query_params": {
-    "type": "DIRECT_LOOKUP",
-    "spatial": ["Hessen"],
-    "temporal": [2022, 2023, 2024, 2025],
-    "attributes": ["population"]
-  },
-  "data": [
-    {"state": "Hessen", "year": 2022, "population": 6391664, "source": "Agent-1"},
-    {"state": "Hessen", "year": 2023, "population": 6445000, "source": "Agent-1"},
-    {"state": "Hessen", "year": 2024, "population": 6510000, "source": "Agent-2"},
-    {"state": "Hessen", "year": 2025, "population": 6580000, "source": "Agent-2"}
-  ],
-  "still_missing": [],
-  "kqml_turns": 1,
-  "total_records": 4
-}
-```
-
-**Status values:**
+`llm` is optional (default: `LLM_DEFAULT`). The response carries `"llm": {"id": …, "label": …}`.
+With `"trace": true` it also carries `"trace"`: every LLM call (stage, model, input/output
+tokens, ms), every SQL attempt (passed the safety check, ran, error), the KQML round trips and
+the classify/extract results — what the evaluator scores.
 
 | Status | Meaning |
 |---|---|
-| `complete` | All requested data found across agents |
-| `partial-complete` | Some data found, some states still missing |
-| `not-found` | No data found anywhere |
+| `complete` | Everything requested was found, across both agents |
+| `partial-complete` | Some found, some still missing everywhere |
+| `not-found` | Nothing found anywhere |
+| `rejected` | The query was classified `UNRELATED`, or named an attribute with no year given |
 
 ### `POST /kqml/receive`
 
-Receives a KQML `ask` from a peer agent. Returns a KQML `tell`.
+Receives a KQML `ask` from the peer agent, answers it against this agent's own database,
+returns a KQML `tell`.
+
+### `GET /llms`
+
+```json
+{"default": "gpt-4o-mini",
+ "models": [{"id": "gpt-4o-mini", "label": "GPT-4o mini", "provider": "openai", "available": true}, …]}
+```
 
 ### `GET /health`
 
@@ -425,51 +395,30 @@ Receives a KQML `ask` from a peer agent. Returns a KQML `tell`.
 
 ---
 
-## Supported Query Types
+## Supported query categories
 
-| Type | Example |
+| Category | Example |
 |---|---|
 | `DIRECT_LOOKUP` | `"Population of Bayern in 2021"` |
 | `SPATIAL_ADJACENCY` | `"Which state borders both Hessen and Hamburg? Show population 2015-2024"` |
 | `SPATIAL_DIRECTION` | `"States north of Bayern, population 2020-2021"` |
 | `SPATIAL_DISTANCE` | `"States within 100 km of München, population in 2021"` |
+| `GEOMETRY_LOOKUP` | `"What is the geometry of Bayern?"` |
+| `SPATIAL_OPERATION` | `"Give me one combined boundary for Bayern and Sachsen"` |
+| `SPATIAL_RELATIONSHIP_BUFFER` | `"Which cities lie within 100 km of Dortmund?"` |
+| `UNRELATED` | anything outside this system's scope — rejected, not guessed at |
 
 ---
 
-## Developer Tools
+## Developer tools
 
-Print the exact SQL that will be executed for any query — without hitting the database:
+Every request also writes a full step-by-step trace — including the exact KQML `ask`/`tell`
+JSON exchanged — to `logs/evaluation_metrics.log` (a new file each day, deleted after `logs.keep_days` days, config/settings.yaml), useful for debugging exactly what a peer was
+asked and what it answered.
 
-```bash
-python -m agent1.utils.show_sql "Give me population for Hessen from 2022 to 2025"
-```
-
-Output:
-```
-============================================================
-  NL Query  : Give me population for Hessen from 2022 to 2025
-  Type      : DIRECT_LOOKUP
-  States    : ['Hessen']
-  Years     : [2022, 2023, 2024, 2025]
-  Attributes: ['population']
-============================================================
-
--- Query 1: Main data lookup
-SELECT s.state_name,
-       sd.stat_year,
-       sd.population
-FROM state_demographics sd
-JOIN states s ON s.state_id = sd.state_id
-WHERE s.state_name = ANY(ARRAY['Hessen'])
-  AND sd.stat_year = ANY(ARRAY[2022, 2023, 2024, 2025])
-ORDER BY s.state_name, sd.stat_year;
-
--- Query 2: Partition check
-SELECT DISTINCT s.state_name
-FROM state_demographics sd
-JOIN states s ON s.state_id = sd.state_id
-WHERE s.state_name = ANY(ARRAY['Hessen']);
-```
+**Evaluation.** `python -m evaluator` runs the test questions over the chosen models and
+scores correctness, tokens, response time, consistency and symmetry; the workbench's
+Evaluation tab drives it and downloads the results as CSV. See `evaluator/README.md`.
 
 ---
 
@@ -479,10 +428,12 @@ WHERE s.state_name = ANY(ARRAY['Hessen']);
 |---|---|
 | `fastapi` | REST API framework |
 | `uvicorn` | ASGI server |
-| `sqlalchemy` | ORM / SQL toolkit |
+| `sqlalchemy` | SQL toolkit — every statement still runs through bound parameters |
 | `psycopg2-binary` | PostgreSQL driver |
 | `httpx` | HTTP client for KQML inter-agent calls |
-| `openai` | GPT-4o mini for NL query parsing |
+| `openai` | LLM calls for classification, extraction, and SQL generation |
+| `sqlglot` | Real SQL parser — powers `validate_sql()`'s injection-safety checks |
+| `pyyaml` | Reads `config/schema/*.yaml` and `config/prompts/*.yaml` |
 | `python-dotenv` | `.env` file loading |
 | `pydantic` | Request/response validation |
 | `kqml-messaging` | Shared KQML message models — [github.com/ishancoderr/kqml-geo](https://github.com/ishancoderr/kqml-geo) |
