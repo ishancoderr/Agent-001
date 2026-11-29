@@ -109,8 +109,13 @@ Agent-001/
 ├── requirements.txt
 ├── README.md                        ← this file
 ├── EXTENDING.md                     ← how to add/remove entities, edit prompts
+├── SETUP.txt                        ← step-by-step Windows setup guide
+├── Dockerfile                       ← image used by the kqml-deploy compose setup
 │
 ├── config/
+│   ├── settings.yaml                ← system-wide settings: LLM models, auth, logs, region,
+│   │                                  distances, directions, operations, runtime limits
+│   ├── users.example.yaml           ← format of config/users.yaml (the login accounts, git-ignored)
 │   ├── schema/
 │   │   ├── entities.yaml            ← every entity type: table, columns, geometry kind
 │   │   ├── attributes.yaml          ← every attribute table hanging off an entity
@@ -128,10 +133,22 @@ Agent-001/
 └── agent1/
     ├── main.py                      ← FastAPI app + startup kqml-messaging version check
     ├── database.py                  ← SQLAlchemy engine + SessionLocal
-    ├── .env                         ← DB credentials, AGENT_NAME, PEER_AGENTS, OPENAI_API_KEY, models
+    ├── settings.py                  ← reads config/settings.yaml; fills ${placeholders} in prompts
+    ├── .env.example                 ← template for .env (DB, agents, API keys, auth secrets)
+    │
+    ├── auth/                        ← login for the workbench and the API
+    │   ├── routes.py                ← POST /auth/login, POST /auth/logout, GET /auth/me
+    │   ├── session.py               ← signed session cookie (JWT); require_user, require_agent_key
+    │   ├── users.py                 ← accounts in config/users.yaml (bcrypt hashes)
+    │   └── __main__.py              ← python -m agent1.auth add-user / remove-user / list-users
+    │
+    ├── llm/                         ← the model behind classify, extract and SQL, chosen per question
+    │   ├── openai_provider.py       ← GPT-4o mini, GPT-4, GPT-4o
+    │   ├── anthropic_provider.py    ← Claude Haiku, Claude Opus
+    │   └── openweight_provider.py   ← Qwen3-8B with/without the QLoRA adapter (openweight-llm service)
     │
     ├── controller/
-    │   ├── query_controller.py      ← POST /query   GET /health
+    │   ├── query_controller.py      ← POST /query   GET /llms   GET /health
     │   └── kqml_controller.py       ← POST /kqml/receive (answering a peer's ask)
     │
     ├── pipeline/                    ← natural language → QueryParams
@@ -156,10 +173,19 @@ Agent-001/
     │   └── peer_client.py           ← builds and sends every KQML message this agent asks with
     │
     ├── result/
-    │   └── merger.py                ← combine this agent's + the peer's records, sorted
+    │   ├── merger.py                ← combine this agent's + the peer's records, sorted
+    │   └── totals.py                ← totals across places, per year, only when every place has a value
     │
     └── evaluation/
-        └── metrics_logger.py        ← writes logs/evaluation_metrics.log (full ask/tell trace per request)
+        ├── metrics_logger.py        ← writes logs/evaluation_metrics.log (full ask/tell trace per request)
+        ├── log_files.py             ← one log file per day, old ones deleted (settings.yaml `logs`)
+        ├── trace.py                 ← per-request record of every LLM call, SQL attempt and KQML trip
+        └── evaluator_launcher.py    ← GET /evaluator/status, POST /evaluator/start (workbench button)
+│
+├── evaluator/                       ← test runner behind the workbench's Evaluation tab (port 8002);
+│                                      see evaluator/README.md
+└── finetune/                        ← training data and test set for the Qwen3-8B QLoRA adapter;
+                                       see finetune/README.md
 ```
 
 The shared package **`kqml-messaging`** (a separate repo,
@@ -251,7 +277,9 @@ to change when a new entity type is added on either side.
 
 - Python 3.10+
 - PostgreSQL 14+ with the **PostGIS** extension
-- An OpenAI API key
+- Git (to install `kqml-messaging` from GitHub)
+- Credentials for at least one language model: an OpenAI or Anthropic API key, or access
+  to the openweight-llm service for Qwen3-8B (see *Choosing the language model* below)
 
 ---
 
@@ -374,6 +402,15 @@ the classify/extract results — what the evaluator scores.
 | `partial-complete` | Some found, some still missing everywhere |
 | `not-found` | Nothing found anywhere |
 | `rejected` | The query was classified `UNRELATED`, or named an attribute with no year given |
+| `error` | The query could not be carried out (e.g. a geometry query with no place, an operation with fewer than two places, an SRID mismatch); `message` says why |
+
+**Totals.** When a question asks for places' values added together ("the combined population
+of Bayern and Berlin in 2018", "total marriages of Hamburg and Bremen"), the extraction adds
+`"aggregate": "sum"` and the response carries `totals`: one total per year and attribute,
+made only when every place has a value for that year (`agent1/result/totals.py`). A year
+with a missing place gets no total; the values that exist are still returned and the missing
+places are named. Which attributes can be summed is set per column in `attributes.yaml`
+(`aggregate: sum`).
 
 ### `POST /kqml/receive`
 
@@ -393,13 +430,19 @@ returns a KQML `tell`.
 {"status": "ok", "agent": "Agent-1"}
 ```
 
+### `GET /evaluator/status`, `POST /evaluator/start`
+
+Used by the workbench's Evaluation tab: whether the evaluator (port 8002) is installed and
+running, and a button to start it as a separate background process. See
+`evaluator/README.md`.
+
 ---
 
 ## Supported query categories
 
 | Category | Example |
 |---|---|
-| `DIRECT_LOOKUP` | `"Population of Bayern in 2021"` |
+| `DIRECT_LOOKUP` | `"Population of Bayern in 2021"`, `"Combined population of Bayern and Berlin in 2018"` |
 | `SPATIAL_ADJACENCY` | `"Which state borders both Hessen and Hamburg? Show population 2015-2024"` |
 | `SPATIAL_DIRECTION` | `"States north of Bayern, population 2020-2021"` |
 | `SPATIAL_DISTANCE` | `"States within 100 km of München, population in 2021"` |
@@ -431,11 +474,14 @@ Evaluation tab drives it and downloads the results as CSV. See `evaluator/README
 | `sqlalchemy` | SQL toolkit — every statement still runs through bound parameters |
 | `psycopg2-binary` | PostgreSQL driver |
 | `httpx` | HTTP client for KQML inter-agent calls |
-| `openai` | LLM calls for classification, extraction, and SQL generation |
+| `openai` | OpenAI models (GPT-4o mini, GPT-4, GPT-4o) for classify, extract and SQL |
+| `anthropic` | Claude models (Haiku, Opus) for the same three calls |
 | `sqlglot` | Real SQL parser — powers `validate_sql()`'s injection-safety checks |
-| `pyyaml` | Reads `config/schema/*.yaml` and `config/prompts/*.yaml` |
+| `pyyaml` | Reads `config/settings.yaml`, `config/schema/*.yaml` and `config/prompts/*.yaml` |
 | `python-dotenv` | `.env` file loading |
 | `pydantic` | Request/response validation |
+| `bcrypt` | Password hashes for the login accounts |
+| `PyJWT` | Signed session cookie |
 | `kqml-messaging` | Shared KQML message models — [github.com/ishancoderr/kqml-geo](https://github.com/ishancoderr/kqml-geo) |
 
 ---

@@ -89,7 +89,8 @@ rounded vertex set. The keys and decimals are in `settings.yaml`
    example" writes the format above with the ticked models.
 3. **Step 3 · run** — the estimate (asks, cost, time; measured averages once a
    model has run) and Start. Each model runs its questions in turn: per
-   question its repeats on Agent-001, then once on Agent-002.
+   question its repeats on Agent-001, then its `peer_repeats` on Agent-002
+   (when symmetry is on).
 4. **Runs** — progress, the question being asked, time left, pause / resume /
    cancel. One run goes at a time (others queue), so response times are not
    distorted. A run continues if the page is closed; if the evaluator stops,
@@ -103,7 +104,9 @@ rounded vertex set. The keys and decimals are in `settings.yaml`
    model's file plus the summary per model. Under "more downloads":
    `asks.csv`, `questions.csv`, `models.csv`, `categories.csv`, `steps.csv`
    (every LLM call, SQL attempt, KQML trip), `verdicts.csv`. UTF-8 with BOM,
-   so Excel shows ü and ß.
+   so Excel shows ü and ß. The category `DIRECT_LOOKUP` is written as
+   `DATA_LOOKUP` in every CSV (its proper name; the agents, the fine-tuned
+   models and `test_set_v2.yaml` still use `DIRECT_LOOKUP`).
 7. **Confirm the answers** — every distinct answer per question, with the
    models and agents that gave it, the difference to the confirmed answer, and
    ✓ / ✗ and a note.

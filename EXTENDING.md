@@ -59,8 +59,13 @@ hospital:
   id_column:       hospital_id
   geometry_column: location
   geometry_kind:   point          # point | linestring | polygon
+  srid:            4326           # REQUIRED — the coordinate system of geometry_column;
+                                   # the agent will not start without it
   enumerable:      false          # true only for a small, fixed, known list (like the
                                    # 16 German states); false for an open-ended set
+  zone_search:     true           # optional — members can be found INSIDE a zone
+                                   # ("which hospitals lie within 30 km of X"); see the
+                                   # comment at the top of entities.yaml
   gazetteer_block: >-
     Hospital names: any reasonable spelling is fine — names are normalized against the
     database automatically after extraction.
@@ -84,6 +89,9 @@ read this file and pick the new entity up automatically.
       label:   "patients treated"
       type:    integer
       aliases: [patients, "patient count", "how many patients"]
+      aggregate: sum              # optional — allows totals across places ("combined
+                                   # patients of Charité and Vivantes"); leave out for a
+                                   # value that must not be added up (a rate, a share)
 ```
 
 `aliases` are the words a user might actually type ("how many patients were treated") that
@@ -107,15 +115,17 @@ hospital:
   Charité: [charite]   # only if a query might reasonably drop the accent
 ```
 
-### Step 5 — Update the two hand-written prompt files
+### Step 5 — Update the hand-written prompt files
 
-This is the one place that isn't automatic, because these two files contain hand-written
+This is the one place that isn't automatic, because these files contain hand-written
 English sentences describing the categories, not generated lists.
 
 **`config/prompts/classify.yaml`** — this decides *which kind of question* a query is
 before anything else runs. Its `DIRECT_LOOKUP`, `GEOMETRY_LOOKUP`, `SPATIAL_OPERATION`, and
-`UNRELATED` category descriptions currently say "German federal states" / "cities/states" —
-update the wording to also mention the new entity, e.g.:
+`UNRELATED` category descriptions currently say "${region_adjective} federal states" /
+"cities/states" (`${region_adjective}` is filled in from `config/settings.yaml`, so the
+region itself is never written in a prompt) — update the wording to also mention the new
+entity, e.g.:
 
 ```yaml
 - 'DIRECT_LOOKUP: asks for a data value this system tracks (e.g. population for a state;
@@ -132,6 +142,11 @@ entity_type_rules:
   - 'Otherwise, if the name is a city → entity_type = "city"'
   ...
 ```
+
+**`spatial_operation.yaml`, `spatial_relationship.yaml`, `spatial_relationship_buffer.yaml`**
+— these name the entity types they show the model explicitly (`gazetteer: [state, city]`).
+If the new entity should be usable in those questions ("combine the areas of…", "which
+hospitals are near…"), add it to that list.
 
 Everything else in `config/prompts/` (`direct_lookup.yaml`'s attribute/gazetteer blocks,
 `config/prompts/sql/`'s schema description) is generated dynamically from `entities.yaml` and

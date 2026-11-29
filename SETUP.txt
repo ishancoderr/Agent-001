@@ -8,7 +8,10 @@ PREREQUISITES
   - Python 3.10+
   - PostgreSQL 14+ with PostGIS extension enabled
   - Git (required to install kqml-messaging from GitHub)
-  - An OpenAI API key (for GPT-4o mini NL query parsing)
+  - Credentials for at least one language model:
+      OpenAI API key       (GPT-4o mini, GPT-4, GPT-4o)
+      Anthropic API key    (Claude Haiku, Claude Opus)
+      openweight-llm host  (Qwen3-8B, with/without QLoRA)
   - Agent 2 running on http://localhost:8001 (peer agent)
 
 
@@ -52,6 +55,12 @@ Make sure venv is activated, then run:
 
 This installs everything including the kqml-messaging
 package directly from GitHub. Git must be on your PATH.
+Agent 1 refuses to start against a kqml-messaging older
+than 2.3.0. If you see that error, update the package:
+
+    pip install --force-reinstall --no-deps "kqml-messaging @ git+https://github.com/ishancoderr/kqml-geo.git"
+
+(or, with an editable copy in D:\kqml-geo: git pull there).
 
 To verify installation:
 
@@ -67,7 +76,8 @@ Open psql or pgAdmin and run:
     \c agent_1_db
     CREATE EXTENSION IF NOT EXISTS postgis;
 
-Then create the required tables:
+Then create the tables that config\schema\entities.yaml
+and config\schema\attributes.yaml describe:
 
     CREATE TABLE states (
         state_id   SERIAL PRIMARY KEY,
@@ -76,28 +86,35 @@ Then create the required tables:
     );
 
     CREATE TABLE cities (
-        city_name VARCHAR(100) PRIMARY KEY,
+        city_id   SERIAL PRIMARY KEY,
+        city_name VARCHAR(100) NOT NULL,
+        state_id  INTEGER REFERENCES states(state_id),
+        lat       DOUBLE PRECISION,
+        lng       DOUBLE PRECISION,
         centroid  GEOMETRY(POINT, 4326)
     );
 
     CREATE TABLE state_demographics (
-        id          SERIAL PRIMARY KEY,
+        stat_id     SERIAL PRIMARY KEY,
         state_id    INTEGER REFERENCES states(state_id),
         stat_year   INTEGER NOT NULL,
         population  BIGINT,
-        marriages   INTEGER,
-        live_births INTEGER
+        live_births BIGINT,
+        marriages   BIGINT
     );
 
 Load Agent 1's partition of the German geospatial dataset
 into these tables. Agent 1 holds the complementary subset
 of states to Agent 2 (roughly 8 of the 16 federal states).
 
+To add another kind of place or attribute later, see
+EXTENDING.md — it is a YAML edit plus a table, no code.
+
 
 ----------------------------------------------------
 STEP 5 — CONFIGURE .env FILE
 ----------------------------------------------------
-Open agent1\.env and make sure these values are set:
+Copy agent1\.env.example to agent1\.env and fill it in:
 
     DB_HOST=localhost
     DB_PORT=5433
@@ -108,17 +125,56 @@ Open agent1\.env and make sure these values are set:
     AGENT_NAME=Agent-1
     PEER_AGENTS=Agent-2=http://localhost:8001
 
+    AUTH_SECRET=<long random value>
+    AGENT_SHARED_KEY=<long random value>
+    COOKIE_SECURE=false
+
     OPENAI_API_KEY=sk-proj-...
+    LLM_DEFAULT=gpt-4o-mini
+    # ANTHROPIC_API_KEY=sk-ant-...
+    # QWEN_HOST=http://<ec2-public-ip>
+    # QWEN_API_KEY=<API_KEY from the openweight-llm server>
 
 AGENT_NAME is who this agent is; PEER_AGENTS lists the
 agents it may ask (name=url, comma-separated). Both are
 required — the agent will not start without them.
 
+AUTH_SECRET and AGENT_SHARED_KEY must have the SAME
+values in Agent 2's .env. Make a random value with:
+
+    python -c "import secrets; print(secrets.token_urlsafe(48))"
+
+COOKIE_SECURE=false is only for a computer without
+HTTPS (plain http://localhost); leave it out on EC2.
+
+A model is offered only when its credentials are set.
+LLM_DEFAULT is used when a request does not choose one
+(ids are listed in config\settings.yaml, llm.models).
+
 Save the file after editing.
 
 
 ----------------------------------------------------
-STEP 6 — RUN AGENT 1
+STEP 6 — CREATE A LOGIN
+----------------------------------------------------
+/query and /llms only answer a logged-in user. Add an
+account (it asks for the password twice):
+
+    python -m agent1.auth add-user <username> --name "Full Name"
+
+Others:
+
+    python -m agent1.auth list-users
+    python -m agent1.auth remove-user <username>
+
+Accounts are stored in config\users.yaml as bcrypt hashes
+(git-ignored). Because both agents share AUTH_SECRET, one
+login works on both — but each agent reads its own
+config\users.yaml, so add the account on Agent 2 too.
+
+
+----------------------------------------------------
+STEP 7 — RUN AGENT 1
 ----------------------------------------------------
 Make sure venv is activated, then run:
 
@@ -129,24 +185,34 @@ You should see output like:
     INFO:     Uvicorn running on http://127.0.0.1:8000
     INFO:     Application startup complete.
 
-Agent 1 is now running on port 8001.
+Agent 1 is now running on port 8000.
 
 NOTE: Use "python -m uvicorn" rather than "uvicorn"
 directly if uvicorn is not on your system PATH.
 
 
 ----------------------------------------------------
-STEP 7 — TEST IT
+STEP 8 — TEST IT
 ----------------------------------------------------
-Health check (should return Agent-1 status):
+Health check (no login needed):
 
-    curl http://localhost:8000/health
+    Invoke-RestMethod http://localhost:8000/health
 
-Submit a natural-language query:
+Log in, then submit a natural-language query with the
+same session (Windows PowerShell):
 
-    curl -X POST http://localhost:8000/query `
-      -H "Content-Type: application/json" `
-      -d '{"query": "Give me population data for Berlin from 2020 to 2022"}'
+    Invoke-RestMethod -Method Post http://localhost:8000/auth/login `
+      -ContentType "application/json" `
+      -Body '{"username": "<username>", "password": "<password>"}' `
+      -SessionVariable s
+
+    Invoke-RestMethod -Method Post http://localhost:8000/query `
+      -ContentType "application/json" `
+      -Body '{"query": "Give me population data for Berlin from 2020 to 2022"}' `
+      -WebSession s
+
+Add "llm": "<model id>" to the body to choose a model;
+GET /llms (with -WebSession s) lists them.
 
 Interactive API docs (Swagger UI):
 
@@ -170,13 +236,27 @@ Queries sent to either agent will automatically trigger
 KQML communication with the peer when local data is
 incomplete.
 
+Optional — the evaluator (the workbench's Evaluation tab,
+port 8002): start it from the tab, or in a third terminal:
+
+      venv\Scripts\activate
+      python -m evaluator
+
+See evaluator\README.md.
+
 
 ----------------------------------------------------
 API ENDPOINTS
 ----------------------------------------------------
-  POST  /query          Natural-language geospatial query
-  POST  /kqml/receive   Receive KQML ask from Agent 2
-  GET   /health         Liveness probe
+  POST  /auth/login          Log in (sets the session cookie)
+  POST  /auth/logout         Log out
+  GET   /auth/me             Who is logged in             (session)
+  POST  /query               Natural-language query       (session)
+  GET   /llms                The models offered           (session)
+  POST  /kqml/receive        KQML ask from Agent 2        (X-Agent-Key)
+  GET   /health              Liveness probe
+  GET   /evaluator/status    Evaluator installed/running  (session)
+  POST  /evaluator/start     Start the evaluator          (session)
 
   Swagger UI : http://127.0.0.1:8000/docs
   ReDoc      : http://127.0.0.1:8000/redoc
@@ -210,10 +290,20 @@ Fix     : Make sure Git is installed and on PATH.
               git --version
           The package is pulled from GitHub during install.
 
-Problem : Parse error / 'OPENAI_API_KEY' not found
-Fix     : The .env file is missing or the key has a
-          trailing space. Open agent1\.env and check
-          OPENAI_API_KEY has no extra spaces.
+Problem : 401 Unauthorized from /query or /llms
+Fix     : Log in first (STEP 8) and send the session with
+          the request. Without HTTPS, COOKIE_SECURE=false
+          must be set in agent1\.env.
+
+Problem : 401 on /kqml/receive / Agent 2 rejects the ask
+Fix     : AGENT_SHARED_KEY (and AUTH_SECRET) must be the
+          same in both agents' .env files.
+
+Problem : A model is missing from GET /llms
+Fix     : Its credentials are not set in agent1\.env
+          (OPENAI_API_KEY, ANTHROPIC_API_KEY, or
+          QWEN_HOST + QWEN_API_KEY). Check for trailing
+          spaces, then restart the agent.
 
 Problem : password authentication failed for postgres
 Fix     : Check DB_PASS in agent1\.env matches your
@@ -232,7 +322,7 @@ Fix     : Connect to agent_1_db and run:
 
 Problem : Agent 2 unreachable during KQML ask
 Fix     : Confirm Agent 2 is running:
-              curl http://localhost:8001/health
+              Invoke-RestMethod http://localhost:8001/health
           Check PEER_AGENTS in agent1\.env.
 
 Problem : RuntimeError: AGENT_NAME is not set

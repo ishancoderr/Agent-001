@@ -72,6 +72,17 @@ The sixteen states, spelled as stored: Baden-Württemberg, Bayern, Berlin, Brand
   | births, live birth, "babies were born" | live_births |
 
 - `entity_type`: `state`.
+- `aggregate: sum` — only when the places' values are to be **added together**:
+  combined, total, cumulative, together, altogether ("the combined population of
+  Sachsen and Sachsen-Anhalt in 2017"). Leave it out otherwise. The places are still
+  listed one by one in `spatial`. Places merged into **one shape** (with or without
+  data) are `SPATIAL_OPERATION` instead.
+
+  ```yaml
+  - {id: d62, category: DIRECT_LOOKUP,
+     question: "What was the combined population of Sachsen and Sachsen-Anhalt in 2017?",
+     extract: {spatial: [Sachsen, Sachsen-Anhalt], temporal: [2017], attributes: [population], entity_type: state, aggregate: sum}}
+  ```
 - **No year in the question** → `temporal: []` and `expect: NEEDS_YEAR`.
 - Avoid "this year", "now", "currently": they become `CURRENT_YEAR`, which changes every year and would make the label wrong next year.
 

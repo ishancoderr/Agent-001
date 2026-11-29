@@ -8,7 +8,9 @@ Training itself happens in the separate repository [kqml-geo-qwen3-qlora](https:
 
 | File | What it is | Edited by |
 |---|---|---|
-| [questions_v1.yaml](questions_v1.yaml) | The questions, each with its category and correct extraction | **a person** — see [HOW_TO_WRITE_QUESTIONS.md](HOW_TO_WRITE_QUESTIONS.md) |
+| [questions_v1.yaml](questions_v1.yaml), [v2](questions_v2.yaml), [v3](questions_v3.yaml) | The questions, each with its category and correct extraction. Each version extends the previous one; **v3 is the current one** (its header says what changed from v2) | **a person** — see [HOW_TO_WRITE_QUESTIONS.md](HOW_TO_WRITE_QUESTIONS.md) |
+| [settings.yaml](settings.yaml) | Which categories form each group, and the validation split (every Nth question) | a person |
+| [test_set_v2.txt](test_set_v2.txt) / [test_set_v2.yaml](test_set_v2.yaml) | The 100 research test questions (t001–t100) and their answer key, used by the evaluator. **Never train on them** | a person |
 | [build_examples.py](build_examples.py) | Turns the YAML into training data: one example per LLM call, train/validation split, duplicates removed | — |
 | [check_dataset.py](check_dataset.py) | Checks every example with the agent's own parser and SQL validator; writes a spreadsheet for spot-checks | — |
 | [reference_sql.py](reference_sql.py) | Writes the correct SQL for every step from `config/schema/*.yaml` | — |
@@ -75,7 +77,13 @@ Everything except the question and the extraction is derived the way the agent d
 - **Every 10th question of each group goes to validation** (d10, d20, g10, …), so every category is represented there.
 - **Duplicates are removed with training first** — an example identical to a training example is dropped from validation (every "which states …" question fetches the same sixteen shapes).
 
-Version 1: 120 questions → 413 examples → **375 train** (109 questions) / **38 validation** (11 questions).
+| Version | Questions | Train examples (questions) | Validation examples (questions) |
+|---|---|---|---|
+| v1 | 120 | 373 (109) | 38 (11) |
+| v2 | 332 | 975 (301) | 101 (31) |
+| v3 | 347 | **1016 (315)** | **103 (32)** |
+
+(As last built; the counts can move slightly when a prompt change makes two examples identical.)
 
 ## Three separate sets
 
@@ -83,7 +91,7 @@ Version 1: 120 questions → 413 examples → **375 train** (109 questions) / **
 |---|---|---|
 | train | ~90% of the YAML questions | teach the model |
 | validation | ~10% of the YAML questions | pick the best epoch; quick before/after check |
-| **test** | the 20 scenario questions of the thesis + the 100 test questions — **never in a YAML here** | the numbers reported in the thesis |
+| **test** | the 20 scenario questions of the thesis + the 100 test questions (`test_set_v2.txt`) — **never in a `questions_vN.yaml`**. Their answer key `test_set_v2.yaml` lives here only for the evaluator; it is never built into training data | the numbers reported in the thesis |
 
 ## What the checker can and cannot catch
 
