@@ -56,7 +56,7 @@ Make sure venv is activated, then run:
 This installs everything including the kqml-messaging
 package directly from GitHub. Git must be on your PATH.
 Agent 1 refuses to start against a kqml-messaging older
-than 2.3.0. If you see that error, update the package:
+than 2.4.0. If you see that error, update the package:
 
     pip install --force-reinstall --no-deps "kqml-messaging @ git+https://github.com/ishancoderr/kqml-geo.git"
 

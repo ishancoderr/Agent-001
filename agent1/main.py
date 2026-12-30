@@ -35,7 +35,7 @@ app.include_router(evaluator_router)
 # The minimum version of the shared KQML library this agent's code needs.
 # Raise it whenever this agent starts using something the library only gained
 # in a newer release.
-REQUIRED_KQML_VERSION = "2.3.0"
+REQUIRED_KQML_VERSION = "2.4.0"
 
 
 def _as_numbers(version: str) -> tuple:
